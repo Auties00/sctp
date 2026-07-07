@@ -1003,7 +1003,8 @@ public final class SctpSocket implements AutoCloseable {
      * blocks while the socket's send buffer is full, and the additional terminals (streaming
      * from an {@link InputStream}, streaming through an {@link OutputStream} and tracked sends)
      * tie the calling thread to the message for even longer, which is why they exist only on the
-     * blocking socket.
+     * blocking socket. The one exception is {@link #trySend(ByteBuffer)}, the best-effort
+     * terminal that drops the message instead of blocking when the send buffer is full.
      */
     public interface SendRequest extends SctpStream.SendRequest {
         @Override
@@ -1014,6 +1015,33 @@ public final class SctpSocket implements AutoCloseable {
 
         @Override
         SendRequest maxRetransmissions(int maxRetransmissions);
+
+        /**
+         * Attempts to send the message with the configured attributes exactly once, dropping it
+         * instead of blocking when the send buffer is full: a {@code false} return means the
+         * buffer had no space and the message was not enqueued, and the call never waits for the
+         * peer to acknowledge data. This is the terminal for real-time and best-effort producers
+         * (media senders, telemetry) whose producing thread must never stall on a congested
+         * association; {@link #send(ByteBuffer)} is the counterpart that blocks until buffer
+         * space frees.
+         *
+         * <p>Only the full send buffer is reported as a {@code false} return
+         * ({@link SendException.ResourceExhaustion} is never thrown); every genuinely erroneous
+         * condition throws exactly as {@link #send(ByteBuffer)} does.
+         *
+         * @param payload the payload; the remaining bytes are handed over to the socket when the
+         *                message is accepted and must not be modified afterwards
+         * @return true if the message was accepted into the send buffer, false if it was dropped
+         *         because the buffer had no space
+         * @throws SendException               if the message fails validation: the payload is
+         *                                     empty ({@link SendException.EmptyPayload}) or
+         *                                     exceeds the configured maximum message size
+         *                                     ({@link SendException.MessageTooLarge}), or the
+         *                                     socket is shutting down
+         *                                     ({@link SendException.ShuttingDown})
+         * @throws AssociationAbortedException if the association is dead
+         */
+        boolean trySend(ByteBuffer payload) throws SendException, AssociationAbortedException;
 
         /**
          * Sends one message whose payload is streamed from {@code payload} until end of stream,
@@ -1557,6 +1585,23 @@ public final class SctpSocket implements AutoCloseable {
         }
 
         @Override
+        public boolean trySend(ByteBuffer payload)
+                throws SendException, AssociationAbortedException {
+            Objects.requireNonNull(payload, "payload");
+            var message = new Message(streamId, payloadProtocol, payload);
+            var callbacks = new ArrayList<Runnable>();
+            boolean accepted;
+            lock.lock();
+            try {
+                accepted = enqueueOnceLocked(message, engineOptions().build(), callbacks);
+            } finally {
+                lock.unlock();
+            }
+            runCallbacks(callbacks);
+            return accepted;
+        }
+
+        @Override
         public void send(InputStream payload)
                 throws IOException, SendException, AssociationAbortedException,
                        InterruptedException {
@@ -1610,6 +1655,40 @@ public final class SctpSocket implements AutoCloseable {
             }
             changed.await();
         }
+    }
+
+    /**
+     * Attempts to enqueue one message without ever waiting: a full send buffer is reported as a
+     * {@code false} return instead of the wait that
+     * {@link #enqueueBlockingLocked(Message, SendOptions, List)} performs. Must be called with
+     * the lock held; dispatches generated events.
+     *
+     * @param message   the message to enqueue
+     * @param options   the engine send options
+     * @param callbacks collects the user callbacks to run once the lock is released
+     * @return true if the message was accepted into the send buffer, false if the buffer had no
+     *         space
+     * @throws SendException               if the message fails validation for a reason other
+     *                                     than a full send buffer
+     * @throws AssociationAbortedException if the association is dead
+     */
+    private boolean enqueueOnceLocked(Message message, SendOptions options,
+                                      List<Runnable> callbacks)
+            throws SendException, AssociationAbortedException {
+        throwIfDeadLocked();
+        if (!hasSendCapacityLocked(message.streamId())) {
+            return false;
+        }
+        advanceEngineClockLocked();
+        try {
+            engine.send(message, options);
+        } catch (SendException.ResourceExhaustion _) {
+            // Raced with data produced by a concurrent enqueue: a full buffer either way
+            dispatchLocked(callbacks);
+            return false;
+        }
+        dispatchLocked(callbacks);
+        return true;
     }
 
     /**

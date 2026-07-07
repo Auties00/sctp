@@ -15,6 +15,7 @@
 package com.github.auties00.sctp;
 
 import com.github.auties00.sctp.exception.AssociationAbortedException;
+import com.github.auties00.sctp.exception.SendException;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -244,6 +245,130 @@ class SctpSocketTest {
                     assertEquals((byte) i, collected.get(i)[0],
                             "ordered stream must deliver messages in send order");
                 }
+            }
+        });
+    }
+
+    @Test
+    void trySendAcceptsAndDeliversWhenTheSendBufferHasSpace() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var sockets = connectedPair();
+            try (var passive = sockets[0]; var active = sockets[1]) {
+                var payload = filledBytes(1_000, 29);
+                var accepted = active.selectStream(StreamId.of(2))
+                        .prepareSend(PROTOCOL)
+                        .ordered(false)
+                        .trySend(ByteBuffer.wrap(payload));
+                assertTrue(accepted, "a fresh socket must accept a best-effort send");
+                var received = passive.receive(RECEIVE_TIMEOUT);
+                assertNotNull(received);
+                assertEquals(StreamId.of(2), received.streamId());
+                assertEquals(PROTOCOL, received.payloadProtocol());
+                assertArrayEquals(payload, payloadBytes(received));
+            }
+        });
+    }
+
+    @Test
+    void trySendDropsInsteadOfBlockingWhenTheSendBufferIsFull() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var transports = loopbackTransportPair();
+            try (var passive = builderFor(transports[0], "A")
+                         .maxReceiverWindowBufferSize(10_000)
+                         .unconnected();
+                 var active = builderFor(transports[1], "Z")
+                         .maxSendBufferSize(6_000)
+                         .perStreamSendQueueLimit(6_000)
+                         .maxRetransmissions(1_000)
+                         .connect(CONNECT_TIMEOUT)) {
+                // The peer never retrieves its messages, so its receive window closes and the
+                // active socket's tiny send buffer stops draining; a best-effort sender must
+                // then observe a drop instead of blocking (the preemptive timeout of this test
+                // is what proves no trySend call ever blocked)
+                var request = active.selectStream(StreamId.of(1)).prepareSend(PROTOCOL);
+                var accepted = 0;
+                var dropped = false;
+                while (!dropped && accepted < 200) {
+                    if (request.trySend(ByteBuffer.wrap(filledBytes(2_000, accepted)))) {
+                        accepted++;
+                    } else {
+                        dropped = true;
+                    }
+                }
+                assertTrue(dropped, "trySend must drop once the send buffer is full");
+                assertTrue(accepted >= 3,
+                        "the send buffer must accept at least its own capacity before dropping");
+                // Every accepted message round-trips intact once the peer starts retrieving,
+                // and the dropped message was never enqueued, so nothing arrives after them
+                for (var i = 0; i < accepted; i++) {
+                    var received = passive.receive(RECEIVE_TIMEOUT);
+                    assertNotNull(received);
+                    assertArrayEquals(filledBytes(2_000, i), payloadBytes(received));
+                }
+                assertNull(passive.receive(Duration.ofMillis(200)),
+                        "a dropped message must never be delivered");
+            }
+        });
+    }
+
+    @Test
+    void trySendStillThrowsForInvalidMessages() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var transports = loopbackTransportPair();
+            try (var passive = builderFor(transports[0], "A").unconnected();
+                 var active = builderFor(transports[1], "Z")
+                         .maxMessageSize(1_000)
+                         .connect(CONNECT_TIMEOUT)) {
+                var request = active.selectStream(StreamId.of(1)).prepareSend(PROTOCOL);
+                assertThrows(SendException.MessageTooLarge.class,
+                        () -> request.trySend(ByteBuffer.wrap(filledBytes(2_000, 43))),
+                        "an oversized message must be rejected, not dropped");
+                assertThrows(SendException.EmptyPayload.class,
+                        () -> request.trySend(ByteBuffer.allocate(0)),
+                        "an empty message must be rejected, not dropped");
+                assertEquals(SocketState.CONNECTED, passive.state());
+            }
+        });
+    }
+
+    @Test
+    void trySendStillThrowsWhileTheSocketIsShuttingDown() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var transports = loopbackTransportPair();
+            var passive = builderFor(transports[0], "A").unconnected();
+            try (var active = builderFor(transports[1], "Z")
+                    .maxRetransmissions(1_000)
+                    .connect(CONNECT_TIMEOUT)) {
+                // Retire the peer silently: it stops responding without any wire traffic, so
+                // the message sent below stays unacknowledged forever and the shutdown can
+                // never progress past its data-draining phase
+                passive.suspend(Duration.ofSeconds(10));
+                var stream = active.selectStream(StreamId.of(1));
+                stream.send(PROTOCOL, ByteBuffer.wrap("pinned".getBytes()));
+                var shutdownOutcome = new CompletableFuture<Throwable>();
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        active.shutdown(Duration.ofSeconds(15));
+                        shutdownOutcome.complete(null);
+                    } catch (Throwable throwable) {
+                        shutdownOutcome.complete(throwable);
+                    }
+                });
+                var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (active.state() != SocketState.SHUTTING_DOWN
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertEquals(SocketState.SHUTTING_DOWN, active.state());
+                var request = stream.prepareSend(PROTOCOL);
+                assertThrows(SendException.ShuttingDown.class,
+                        () -> request.trySend(ByteBuffer.wrap("late".getBytes())),
+                        "a send during the shutdown must be rejected, not dropped");
+                // Closing the socket abortively releases the parked shutdown call
+                active.close();
+                assertNull(shutdownOutcome.get(10, TimeUnit.SECONDS));
+            } finally {
+                passive.close();
             }
         });
     }
