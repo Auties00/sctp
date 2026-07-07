@@ -1,0 +1,2565 @@
+// Copyright 2026 The dcSCTP Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.github.auties00.sctp;
+
+import com.github.auties00.sctp.association.Socket;
+import com.github.auties00.sctp.exception.AssociationAbortedException;
+import com.github.auties00.sctp.exception.BatchSendException;
+import com.github.auties00.sctp.exception.ResetStreamsException;
+import com.github.auties00.sctp.exception.SendException;
+import com.github.auties00.sctp.exception.SuspendException;
+import com.github.auties00.sctp.association.SctpOptions;
+import com.github.auties00.sctp.association.SendOptions;
+import com.github.auties00.sctp.timer.SocketTime;
+import com.github.auties00.sctp.packet.SctpPacket;
+import com.github.auties00.sctp.packet.chunk.DataChunk;
+import com.github.auties00.sctp.transmit.SendQueue;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.SocketAddress;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.channels.ByteChannel;
+import java.nio.channels.DatagramChannel;
+import java.nio.channels.SelectableChannel;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.SequencedCollection;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.random.RandomGenerator;
+
+/**
+ * A blocking SCTP socket that owns its transport: the headline API of this library.
+ *
+ * <p>An {@code SctpSocket} runs one SCTP association over a user-provided datagram transport: a
+ * connected {@link DatagramSocket}, a connected blocking {@link DatagramChannel}, or any custom
+ * {@link ByteChannel} that moves one datagram per read/write (a DTLS engine, a test pipe). The
+ * socket is created through one of the {@link #builder(ByteChannel) builder} methods and its
+ * {@linkplain Builder builder} terminals, configured with the same options as the protocol engine,
+ * and used through plain blocking calls; there is no listener interface and no event loop to
+ * drive.
+ *
+ * <p><strong>Threading model.</strong> Internally the socket runs three
+ * {@linkplain Thread#ofVirtual() virtual threads}: a reader that blocks on the transport and feeds
+ * received packets to the protocol engine, a timer that sleeps until the engine's next timeout,
+ * and a writer that hands generated packets to the transport. No platform threads are created and
+ * no executors are exposed. All state is guarded by one internal lock (never held across a
+ * transport read or write, so a slow transport cannot freeze the socket), making every method
+ * safe to call from any thread, including virtual threads belonging to the caller.
+ *
+ * <p><strong>Blocking semantics.</strong> {@link #receive()} blocks until a message arrives;
+ * send operations validate synchronously and block while the send buffer is full, resuming as the
+ * peer acknowledges data. If the association dies (aborted by either peer, closed, or the
+ * transport failed), every blocked call and every subsequent call throws
+ * {@link AssociationAbortedException}. Blocking calls honor {@linkplain Thread#interrupt()
+ * interruption} by throwing {@link InterruptedException}.
+ *
+ * <p><strong>Receive payload lend contract.</strong> The payload of a {@link Message} returned by
+ * {@link #receive()} is a read-only {@link ByteBuffer} <em>lent</em> by the socket: it is
+ * guaranteed valid only until the next {@code receive} call returns, and reading it after that
+ * point is undefined. Callers that keep message payloads must copy the bytes out first. On the
+ * send path, payload buffers are handed over to the socket following the {@link Message} contract:
+ * the bytes between position and limit must not be modified once a send operation is invoked.
+ *
+ * <p><strong>Transport ownership.</strong> The socket owns its transport once a builder terminal
+ * returns: {@link #close()} closes it, and a successful {@link #suspend(Duration)} (which
+ * retires the socket silently, without any wire traffic) closes it as well. Suspended
+ * associations are resumed over a fresh transport with the builders'
+ * {@code resume(...)} terminals.
+ *
+ * <p>Typical usage:
+ * {@snippet lang = java:
+ * try (var socket = SctpSocket.builder(datagramSocket).connect(Duration.ofSeconds(5))) {
+ *     socket.selectStream(StreamId.of(1))
+ *             .send(PayloadProtocolId.of(53), ByteBuffer.wrap(payload));
+ *     var reply = socket.receive();
+ * }
+ *}
+ */
+public final class SctpSocket implements AutoCloseable {
+    private static final System.Logger LOGGER = System.getLogger(SctpSocket.class.getName());
+
+    /**
+     * The most bytes a single datagram can carry, used to size transport receive buffers.
+     */
+    private static final int MAX_DATAGRAM_SIZE = 65535;
+
+    private final Socket engine;
+    private final Transport transport;
+    private final Consumer<List<SctpStream>> onIncomingStreamsReset;
+    private final ReentrantLock lock;
+    private final Condition changed;
+
+    /**
+     * The serialized packets generated by the engine and not yet written to the transport;
+     * guarded by {@link #lock}. Packets are queued by {@link #dispatchLocked(List)} and written
+     * in FIFO order by {@link #flushWrites()}, never while holding {@link #lock}, so a blocking
+     * transport write cannot freeze the socket.
+     */
+    private final ArrayDeque<byte[]> pendingWrites;
+
+    /**
+     * Serializes transport writes across threads, so queued packets keep their FIFO order while
+     * {@link #lock} stays free during the (possibly blocking) writes.
+     */
+    private final ReentrantLock writeLock;
+
+    private final Map<Long, TrackedSend> trackedSends;
+    private final List<ResetWaiter> resetWaiters;
+    private final long epochNanos;
+    private final int streamingChunkSize;
+    private final int streamingHighWaterMark;
+
+    /**
+     * The next lifecycle id used to correlate tracked sends; guarded by {@link #lock}.
+     */
+    private long nextLifecycleId;
+
+    /**
+     * Whether the engine reported the association as connected; guarded by {@link #lock}.
+     */
+    private boolean connected;
+
+    /**
+     * Whether the engine reported the association as closed (gracefully or by {@link #close()});
+     * guarded by {@link #lock}.
+     */
+    private boolean closed;
+
+    /**
+     * Whether the socket has been terminated: closed, shut down or suspended. Stops the internal
+     * threads; guarded by {@link #lock}.
+     */
+    private boolean terminated;
+
+    /**
+     * The category and reason of the error that ended the association, or {@code null} kind while
+     * the association is alive; guarded by {@link #lock}.
+     */
+    private ErrorKind deathKind;
+    private String deathReason;
+
+    private SctpSocket(String name, SctpOptions options, RandomGenerator random,
+                       Transport transport, Consumer<List<SctpStream>> onIncomingStreamsReset) {
+        this.engine = new Socket(name, options, random);
+        this.transport = transport;
+        this.onIncomingStreamsReset = onIncomingStreamsReset;
+        this.lock = new ReentrantLock();
+        this.changed = lock.newCondition();
+        this.pendingWrites = new ArrayDeque<>();
+        this.writeLock = new ReentrantLock();
+        this.trackedSends = new HashMap<>();
+        this.resetWaiters = new ArrayList<>();
+        this.epochNanos = System.nanoTime();
+        this.nextLifecycleId = 1;
+        this.streamingChunkSize = Math.max(1,
+                options.mtu() - SctpPacket.COMMON_HEADER_SIZE - DataChunk.HEADER_SIZE);
+        this.streamingHighWaterMark = Math.max(2 * streamingChunkSize,
+                Math.min(Math.min(options.maxSendBufferSize(), options.perStreamSendQueueLimit()),
+                        MAX_DATAGRAM_SIZE) / 2);
+    }
+
+    /**
+     * Starts building a socket over an already-addressed {@link ByteChannel} transport: each
+     * {@code read} must return exactly one received datagram and each {@code write} must send its
+     * whole buffer as one datagram. A connected blocking {@link DatagramChannel} qualifies
+     * directly; DTLS engines and in-memory pipes implement the same contract. The channel must
+     * support one concurrently blocked read alongside writes from other threads.
+     *
+     * @param channel the transport channel; must be open and in blocking mode, and, when it is a
+     *                {@link DatagramChannel}, connected
+     * @return an addressed builder over {@code channel}
+     * @throws NullPointerException     if {@code channel} is {@code null}
+     * @throws IllegalArgumentException if {@code channel} is closed, non-blocking, or an
+     *                                  unconnected {@link DatagramChannel}
+     */
+    public static Builder.Addressed builder(ByteChannel channel) {
+        Objects.requireNonNull(channel, "channel");
+        if (!channel.isOpen()) {
+            throw new IllegalArgumentException("channel must be open");
+        }
+        if (channel instanceof SelectableChannel selectable && !selectable.isBlocking()) {
+            throw new IllegalArgumentException("channel must be in blocking mode");
+        }
+        if (channel instanceof DatagramChannel datagram && !datagram.isConnected()) {
+            throw new IllegalArgumentException("datagram channel must be connected");
+        }
+        return new Builder.Addressed(new ByteChannelTransport(channel));
+    }
+
+    /**
+     * Starts building a socket over an already-addressed {@link DatagramSocket} transport.
+     *
+     * @param socket the transport socket; must be open and connected
+     * @return an addressed builder over {@code socket}
+     * @throws NullPointerException     if {@code socket} is {@code null}
+     * @throws IllegalArgumentException if {@code socket} is closed or not connected
+     */
+    public static Builder.Addressed builder(DatagramSocket socket) {
+        Objects.requireNonNull(socket, "socket");
+        if (socket.isClosed()) {
+            throw new IllegalArgumentException("socket must be open");
+        }
+        if (!socket.isConnected()) {
+            throw new IllegalArgumentException("socket must be connected");
+        }
+        return new Builder.Addressed(new DatagramSocketTransport(socket));
+    }
+
+    /**
+     * Starts building a socket whose transport this library creates, addresses and owns: the
+     * supplier provides an unconnected {@link DatagramSocket} (typically
+     * {@code new DatagramSocket()} wrapped to handle the checked exception, or a pre-bound one),
+     * and the builder's terminals connect it to the remote address they are given.
+     * {@link DatagramChannel} users adapt with {@code () -> channel.socket()}.
+     *
+     * @param transportFactory the factory of the transport socket, invoked once per terminal call
+     * @return an unaddressed builder over the factory
+     * @throws NullPointerException if {@code transportFactory} is {@code null}
+     */
+    public static Builder.Unaddressed builder(Supplier<DatagramSocket> transportFactory) {
+        Objects.requireNonNull(transportFactory, "transportFactory");
+        return new Builder.Unaddressed(transportFactory);
+    }
+
+    /**
+     * Returns the version of this library.
+     *
+     * <p>The version is read from the {@code Implementation-Version} attribute of the jar
+     * manifest, which is available when running from the released jar; when it is not available,
+     * for example when running from exploded classes, {@code "dev"} is returned.
+     *
+     * @return the version of this library, or {@code "dev"} if it is unknown
+     */
+    public static String version() {
+        return Socket.version();
+    }
+
+    /**
+     * The builder of an {@link SctpSocket}, sealed into two families named for who owns transport
+     * addressing: {@link Addressed} wraps a transport that already knows its peer, while
+     * {@link Unaddressed} creates, addresses and owns the transport itself. The shared option
+     * methods configure the association and are implemented once here, each returning the
+     * concrete builder through the self type {@code B} so chaining stays typed; each family
+     * finishes with its own terminals.
+     *
+     * <p>Options are validated when a terminal is invoked; invalid values are rejected with an
+     * {@link IllegalArgumentException} (or {@link NullPointerException} for {@code null}s).
+     * Builders are single-use and not thread-safe.
+     *
+     * @param <B> the self type, the concrete builder family that every option method returns
+     */
+    public static abstract sealed class Builder<B extends Builder<B>>
+            permits Builder.Addressed, Builder.Unaddressed {
+        private final SctpOptions.Builder options;
+        private String name;
+        private RandomGenerator random;
+        private Consumer<List<SctpStream>> onIncomingStreamsReset;
+
+        private Builder() {
+            this.options = SctpOptions.builder();
+            this.name = "sctp";
+        }
+
+        /**
+         * Names the socket, for log messages only.
+         *
+         * @param name the socket name
+         * @return this builder
+         * @throws NullPointerException if {@code name} is {@code null}
+         */
+        public B name(String name) {
+            this.name = Objects.requireNonNull(name, "name");
+            return self();
+        }
+
+        /**
+         * Sets the source of the socket's random material (initial transmission sequence number,
+         * verification tags, tie tags). Defaults to {@link SecureRandom#getInstanceStrong()};
+         * tests inject a deterministic generator here.
+         *
+         * @param random the random generator
+         * @return this builder
+         * @throws NullPointerException if {@code random} is {@code null}
+         */
+        public B random(RandomGenerator random) {
+            this.random = Objects.requireNonNull(random, "random");
+            return self();
+        }
+
+        /**
+         * Registers the handler invoked when the peer resets some of its outgoing streams, the
+         * one asynchronous notification of this API, as it is initiated by the peer. The handler
+         * receives the affected streams as handles (an empty list means every stream was reset)
+         * and runs on an internal virtual thread without holding the socket's lock, so it may
+         * freely call back into the socket; it should not block for long, as packet processing
+         * waits for it.
+         *
+         * @param handler the handler of peer-initiated stream resets
+         * @return this builder
+         * @throws NullPointerException if {@code handler} is {@code null}
+         */
+        public B onIncomingStreamsReset(Consumer<List<SctpStream>> handler) {
+            this.onIncomingStreamsReset = Objects.requireNonNull(handler, "handler");
+            return self();
+        }
+
+        /**
+         * Sets the local SCTP port written in the common header of every packet. Incoming packets
+         * are verified to be addressed to it (default: 5000).
+         *
+         * @param localPort the local port, an unsigned 16-bit value
+         * @return this builder
+         */
+        public B localPort(int localPort) {
+            options.localPort(localPort);
+            return self();
+        }
+
+        /**
+         * Sets the remote SCTP port written in the common header of every packet (default: 5000).
+         *
+         * @param remotePort the remote port, an unsigned 16-bit value
+         * @return this builder
+         */
+        public B remotePort(int remotePort) {
+            options.remotePort(remotePort);
+            return self();
+        }
+
+        /**
+         * Sets the announced maximum number of incoming streams. The value is constant for the
+         * association's lifetime (default: 65535).
+         *
+         * @param announcedMaximumIncomingStreams the maximum, an unsigned 16-bit value
+         * @return this builder
+         */
+        public B announcedMaximumIncomingStreams(int announcedMaximumIncomingStreams) {
+            options.announcedMaximumIncomingStreams(announcedMaximumIncomingStreams);
+            return self();
+        }
+
+        /**
+         * Sets the announced maximum number of outgoing streams. The value is constant for the
+         * association's lifetime (default: 65535).
+         *
+         * @param announcedMaximumOutgoingStreams the maximum, an unsigned 16-bit value
+         * @return this builder
+         */
+        public B announcedMaximumOutgoingStreams(int announcedMaximumOutgoingStreams) {
+            options.announcedMaximumOutgoingStreams(announcedMaximumOutgoingStreams);
+            return self();
+        }
+
+        /**
+         * Sets the maximum SCTP packet size: generated packets never exceed it. It does not
+         * include any overhead from DTLS, TURN, UDP or IP headers (default: 1191, derived from
+         * the minimum IPv6 MTU minus conservative header estimates).
+         *
+         * @param maxTransmissionUnit the maximum SCTP packet size, in bytes
+         * @return this builder
+         */
+        public B maxTransmissionUnit(int maxTransmissionUnit) {
+            options.mtu(maxTransmissionUnit);
+            return self();
+        }
+
+        /**
+         * Sets the largest allowed payload of a sent message; larger sends are rejected. Incoming
+         * messages are not affected (default: 262144).
+         *
+         * @param maxMessageSize the largest allowed sent payload, in bytes
+         * @return this builder
+         */
+        public B maxMessageSize(int maxMessageSize) {
+            options.maxMessageSize(maxMessageSize);
+            return self();
+        }
+
+        /**
+         * Sets the priority streams start with, until overridden per stream with
+         * {@link SctpStream#setPriority(int)} (default: 256).
+         *
+         * @param defaultStreamPriority the default priority, an unsigned 16-bit value
+         * @return this builder
+         */
+        public B defaultStreamPriority(int defaultStreamPriority) {
+            options.defaultStreamPriority(defaultStreamPriority);
+            return self();
+        }
+
+        /**
+         * Sets the maximum receive window buffer size, which bounds receive-side memory and
+         * should exceed the largest message to be received (default: 5242880).
+         *
+         * @param maxReceiverWindowBufferSize the receive window buffer size, in bytes
+         * @return this builder
+         */
+        public B maxReceiverWindowBufferSize(int maxReceiverWindowBufferSize) {
+            options.maxReceiverWindowBufferSize(maxReceiverWindowBufferSize);
+            return self();
+        }
+
+        /**
+         * Sets the total send buffer size: blocking sends wait while the buffered amount is at or
+         * above it (default: 2000000).
+         *
+         * @param maxSendBufferSize the send buffer size limit, in bytes
+         * @return this builder
+         */
+        public B maxSendBufferSize(int maxSendBufferSize) {
+            options.maxSendBufferSize(maxSendBufferSize);
+            return self();
+        }
+
+        /**
+         * Sets the per-stream send buffer limit, the per-stream counterpart of
+         * {@link #maxSendBufferSize(int)} (default: 2000000).
+         *
+         * @param perStreamSendQueueLimit the per-stream send buffer limit, in bytes
+         * @return this builder
+         */
+        public B perStreamSendQueueLimit(int perStreamSendQueueLimit) {
+            options.perStreamSendQueueLimit(perStreamSendQueueLimit);
+            return self();
+        }
+
+        /**
+         * Sets the threshold under which the total buffered send amount is considered "low"
+         * (default: 1800000).
+         *
+         * @param totalBufferedAmountLowThreshold the threshold, in bytes
+         * @return this builder
+         */
+        public B totalBufferedAmountLowThreshold(int totalBufferedAmountLowThreshold) {
+            options.totalBufferedAmountLowThreshold(totalBufferedAmountLowThreshold);
+            return self();
+        }
+
+        /**
+         * Sets the default per-stream threshold under which a stream's buffered send amount is
+         * considered "low" (default: 0).
+         *
+         * @param defaultStreamBufferedAmountLowThreshold the threshold, in bytes
+         * @return this builder
+         */
+        public B defaultStreamBufferedAmountLowThreshold(int defaultStreamBufferedAmountLowThreshold) {
+            options.defaultStreamBufferedAmountLowThreshold(defaultStreamBufferedAmountLowThreshold);
+            return self();
+        }
+
+        /**
+         * Sets the largest accepted round-trip time measurement; larger measurements are
+         * discarded (default: 60 seconds).
+         *
+         * @param roundTripTimeMax the largest accepted round-trip time
+         * @return this builder
+         */
+        public B roundTripTimeMax(Duration roundTripTimeMax) {
+            options.rttMax(roundTripTimeMax);
+            return self();
+        }
+
+        /**
+         * Sets the initial retransmission timeout (default: 500 milliseconds).
+         *
+         * @param retransmissionTimeoutInitial the initial retransmission timeout
+         * @return this builder
+         */
+        public B retransmissionTimeoutInitial(Duration retransmissionTimeoutInitial) {
+            options.rtoInitial(retransmissionTimeoutInitial);
+            return self();
+        }
+
+        /**
+         * Sets the minimum retransmission timeout, which must exceed the peer's expected delayed
+         * acknowledgement timeout (default: 400 milliseconds).
+         *
+         * @param retransmissionTimeoutMin the minimum retransmission timeout
+         * @return this builder
+         */
+        public B retransmissionTimeoutMin(Duration retransmissionTimeoutMin) {
+            options.rtoMin(retransmissionTimeoutMin);
+            return self();
+        }
+
+        /**
+         * Sets the maximum retransmission timeout (default: 60 seconds).
+         *
+         * @param retransmissionTimeoutMax the maximum retransmission timeout
+         * @return this builder
+         */
+        public B retransmissionTimeoutMax(Duration retransmissionTimeoutMax) {
+            options.rtoMax(retransmissionTimeoutMax);
+            return self();
+        }
+
+        /**
+         * Sets the T1-init timer, which paces INIT retransmissions during connection
+         * establishment (default: 1 second).
+         *
+         * @param t1InitTimeout the T1-init timeout
+         * @return this builder
+         */
+        public B t1InitTimeout(Duration t1InitTimeout) {
+            options.t1InitTimeout(t1InitTimeout);
+            return self();
+        }
+
+        /**
+         * Sets the T1-cookie timer, which paces COOKIE-ECHO retransmissions during connection
+         * establishment (default: 1 second).
+         *
+         * @param t1CookieTimeout the T1-cookie timeout
+         * @return this builder
+         */
+        public B t1CookieTimeout(Duration t1CookieTimeout) {
+            options.t1CookieTimeout(t1CookieTimeout);
+            return self();
+        }
+
+        /**
+         * Sets the T2-shutdown timer, which paces SHUTDOWN retransmissions during graceful
+         * shutdown (default: 1 second).
+         *
+         * @param t2ShutdownTimeout the T2-shutdown timeout
+         * @return this builder
+         */
+        public B t2ShutdownTimeout(Duration t2ShutdownTimeout) {
+            options.t2ShutdownTimeout(t2ShutdownTimeout);
+            return self();
+        }
+
+        /**
+         * Caps how large the exponentially backed-off timers (T1-init, T1-cookie, T2-shutdown,
+         * T3-rtx) can grow. Lower caps recover faster from transient network issues but may
+         * require raising the retransmission limits (default: uncapped).
+         *
+         * @param maxTimerBackoffDuration the upper bound on backed-off timeouts
+         * @return this builder
+         * @throws NullPointerException if {@code maxTimerBackoffDuration} is {@code null}
+         */
+        public B maxTimerBackoffDuration(Duration maxTimerBackoffDuration) {
+            options.maxTimerBackoffDuration(maxTimerBackoffDuration);
+            return self();
+        }
+
+        /**
+         * Sets the heartbeat interval, used on idle connections only; zero disables heartbeats
+         * (default: 30 seconds).
+         *
+         * @param heartbeatInterval the heartbeat interval
+         * @return this builder
+         */
+        public B heartbeatInterval(Duration heartbeatInterval) {
+            options.heartbeatInterval(heartbeatInterval);
+            return self();
+        }
+
+        /**
+         * Sets the longest time between receiving an unacknowledged packet and sending the SACK
+         * for it; the smaller of half the retransmission timeout and this value is used
+         * (default: 200 milliseconds).
+         *
+         * @param delayedAcknowledgementMaxTimeout the delayed acknowledgement timeout
+         * @return this builder
+         */
+        public B delayedAcknowledgementMaxTimeout(Duration delayedAcknowledgementMaxTimeout) {
+            options.delayedAckMaxTimeout(delayedAcknowledgementMaxTimeout);
+            return self();
+        }
+
+        /**
+         * Sets the lower limit of the measured round-trip time variance. Values below the peer's
+         * delayed acknowledgement timeout (plus margin) risk unnecessary retransmissions
+         * (default: 220 milliseconds).
+         *
+         * @param minRoundTripTimeVariance the minimum round-trip time variance
+         * @return this builder
+         */
+        public B minRoundTripTimeVariance(Duration minRoundTripTimeVariance) {
+            options.minRttVariance(minRoundTripTimeVariance);
+            return self();
+        }
+
+        /**
+         * Sets the initial congestion window size, in units of the maximum transmission unit
+         * (default: 10).
+         *
+         * @param maxTransmissionUnits the initial congestion window, in packets
+         * @return this builder
+         */
+        public B initialCongestionWindow(int maxTransmissionUnits) {
+            options.cwndMtusInitial(maxTransmissionUnits);
+            return self();
+        }
+
+        /**
+         * Sets the minimum congestion window size upon detection of packet loss by selective
+         * acknowledgement, in units of the maximum transmission unit (default: 4).
+         *
+         * @param maxTransmissionUnits the minimum congestion window, in packets
+         * @return this builder
+         */
+        public B minCongestionWindow(int maxTransmissionUnits) {
+            options.cwndMtusMin(maxTransmissionUnits);
+            return self();
+        }
+
+        /**
+         * Sets the congestion window size, in units of the maximum transmission unit, at or above
+         * which the congestion controller avoids filling the window completely when that would
+         * fragment large messages into very small packets (default: 6).
+         *
+         * @param maxTransmissionUnits the threshold, in packets
+         * @return this builder
+         */
+        public B avoidFragmentationCongestionWindow(int maxTransmissionUnits) {
+            options.avoidFragmentationCwndMtus(maxTransmissionUnits);
+            return self();
+        }
+
+        /**
+         * Sets the number of packets that may be sent in one burst (default: 4).
+         *
+         * @param maxBurst the burst limit, in packets
+         * @return this builder
+         */
+        public B maxBurst(int maxBurst) {
+            options.maxBurst(maxBurst);
+            return self();
+        }
+
+        /**
+         * Sets the maximum number of retransmission attempts per DATA chunk before the
+         * association is considered lost (default: 10).
+         *
+         * @param maxRetransmissions the retransmission limit
+         * @return this builder
+         */
+        public B maxRetransmissions(int maxRetransmissions) {
+            options.maxRetransmissions(maxRetransmissions);
+            return self();
+        }
+
+        /**
+         * Sets the maximum number of INIT retransmission attempts before a connection attempt is
+         * abandoned (default: 8).
+         *
+         * @param maxInitRetransmissions the INIT retransmission limit
+         * @return this builder
+         */
+        public B maxInitRetransmissions(int maxInitRetransmissions) {
+            options.maxInitRetransmits(maxInitRetransmissions);
+            return self();
+        }
+
+        /**
+         * Enables or disables the RFC 3758 Partial Reliability Extension, which message
+         * lifetimes, retransmission limits and streaming sends rely on (default: enabled).
+         *
+         * @param partialReliability whether partial reliability is negotiated
+         * @return this builder
+         */
+        public B partialReliability(boolean partialReliability) {
+            options.enablePartialReliability(partialReliability);
+            return self();
+        }
+
+        /**
+         * Enables or disables RFC 8260 stream schedulers and user message interleaving
+         * (default: disabled).
+         *
+         * @param messageInterleaving whether message interleaving is negotiated
+         * @return this builder
+         */
+        public B messageInterleaving(boolean messageInterleaving) {
+            options.enableMessageInterleaving(messageInterleaving);
+            return self();
+        }
+
+        /**
+         * Sets whether the current retransmission timeout is added to the heartbeat interval
+         * (default: true).
+         *
+         * @param include whether the retransmission timeout is added
+         * @return this builder
+         */
+        public B heartbeatIntervalIncludesRoundTripTime(boolean include) {
+            options.heartbeatIntervalIncludeRtt(include);
+            return self();
+        }
+
+        /**
+         * Sets the RFC 9653 zero-checksum alternate error detection method. Both peers must be
+         * configured with the same explicit method for checksums to be elided (default:
+         * {@link ZeroChecksumMethod#NONE}).
+         *
+         * @param zeroChecksumMethod the alternate error detection method
+         * @return this builder
+         * @throws NullPointerException if {@code zeroChecksumMethod} is {@code null}
+         */
+        public B zeroChecksumMethod(ZeroChecksumMethod zeroChecksumMethod) {
+            options.zeroChecksumMethod(zeroChecksumMethod);
+            return self();
+        }
+
+        /**
+         * Sets the SCTP implementation identity this socket declares: the state cookie minted
+         * during connection establishment starts with that identity's
+         * {@linkplain SctpImplementation#cookieSignature() cookie signature}, which is what
+         * peers' implementation detection heuristics read (default:
+         * {@link SctpImplementation#DCSCTP_JAVA}).
+         *
+         * <p>Any identity with a nonzero cookie signature is accepted: the built-in constants,
+         * including {@link SctpImplementation#USRSCTP}, and custom identities created with the
+         * {@link SctpImplementation} factories. Only {@link SctpImplementation#UNKNOWN}, the
+         * detection sentinel with signature zero, is rejected when a terminal is invoked. The
+         * state cookie is opaque to the peer and echoed back verbatim, so the choice has no wire
+         * interoperability impact beyond how the peer reports this socket in its equivalent of
+         * {@link NegotiatedCapabilities#peerImplementation()}.
+         *
+         * @param implementation the identity whose cookie signature is minted
+         * @return this builder
+         * @throws NullPointerException     if {@code implementation} is {@code null}
+         * @throws IllegalArgumentException if {@code implementation} has a cookie signature of
+         *                                  zero (thrown by the terminal)
+         */
+        public B implementation(SctpImplementation implementation) {
+            options.implementation(implementation);
+            return self();
+        }
+
+        /**
+         * Enables or disables wire and event tracing: every sent and received packet is dumped in
+         * Wireshark {@code text2pcap} format through {@link System.Logger} (default: disabled).
+         *
+         * @param packetLogging whether packet dumps and event traces are emitted
+         * @return this builder
+         */
+        public B packetLogging(boolean packetLogging) {
+            options.packetLogging(packetLogging);
+            return self();
+        }
+
+        /**
+         * Returns this builder with its concrete family type, which lets the shared option
+         * methods keep chains typed.
+         *
+         * @return this builder
+         */
+        abstract B self();
+
+        SctpSocket build(Transport transport) {
+            var random = this.random != null ? this.random : strongRandom();
+            return new SctpSocket(name, options.build(), random, transport,
+                    onIncomingStreamsReset);
+        }
+
+        private static RandomGenerator strongRandom() {
+            try {
+                return SecureRandom.getInstanceStrong();
+            } catch (NoSuchAlgorithmException exception) {
+                // Every Java platform is required to ship at least one strong SecureRandom
+                throw new AssertionError("no strong SecureRandom available", exception);
+            }
+        }
+
+        /**
+         * The builder family over an already-addressed transport: the caller created the
+         * transport and connected it to the peer; the socket owns it from the first terminal
+         * call onwards.
+         */
+        public static final class Addressed extends Builder<Addressed> {
+            private final Transport transport;
+
+            private Addressed(Transport transport) {
+                this.transport = transport;
+            }
+
+            @Override
+            Addressed self() {
+                return this;
+            }
+
+            /**
+             * Connects: performs the blocking SCTP four-way handshake over the transport and
+             * returns the connected socket. On failure (handshake timeout, abort or
+             * interruption), the socket and its transport are closed before throwing.
+             *
+             * @param timeout how long to wait for the handshake to complete
+             * @return the connected socket
+             * @throws IOException                 if the transport fails, or, as a
+             *                                     {@link SocketTimeoutException}, if the
+             *                                     handshake does not complete within
+             *                                     {@code timeout}
+             * @throws AssociationAbortedException if the connection attempt is aborted, for
+             *                                     example after too many INIT retransmissions
+             * @throws InterruptedException        if the calling thread is interrupted while
+             *                                     waiting
+             * @throws NullPointerException        if {@code timeout} is {@code null}
+             * @throws IllegalArgumentException    if {@code timeout} is negative or any option
+             *                                     is out of range
+             */
+            public SctpSocket connect(Duration timeout)
+                    throws IOException, AssociationAbortedException, InterruptedException {
+                var socket = build(transport);
+                return socket.connectBlocking(timeout);
+            }
+
+            /**
+             * Builds the socket without initiating a handshake: outgoing messages queue until an
+             * association exists, and a peer-initiated handshake (passive open) is accepted and
+             * completes the association.
+             *
+             * @return the socket, listening for a peer-initiated handshake
+             * @throws IllegalArgumentException if any option is out of range
+             */
+            public SctpSocket unconnected() {
+                var socket = build(transport);
+                socket.startThreads();
+                return socket;
+            }
+
+            /**
+             * Resumes an association previously captured by {@link SctpSocket#suspend(Duration)}:
+             * the socket picks up exactly where the suspended one stopped, with the same
+             * verification tags and sequence numbers, so the peer never notices the move.
+             *
+             * @param suspended the suspended association to resume
+             * @return the resumed socket, connected if {@code suspended} was captured from a
+             *         connected association
+             * @throws NullPointerException     if {@code suspended} is {@code null}
+             * @throws IllegalArgumentException if any option is out of range
+             */
+            public SctpSocket resume(SuspendedAssociation suspended) {
+                Objects.requireNonNull(suspended, "suspended");
+                var socket = build(transport);
+                socket.resumeFromState(suspended);
+                return socket;
+            }
+        }
+
+        /**
+         * The builder family whose transport this library creates, addresses and owns: the
+         * terminals receive the remote address, connect the supplied {@link DatagramSocket} to it
+         * and hand the transport to the socket. There is no {@code unconnected()} terminal, as a
+         * passive open requires an already-known peer.
+         */
+        public static final class Unaddressed extends Builder<Unaddressed> {
+            private final Supplier<DatagramSocket> transportFactory;
+
+            private Unaddressed(Supplier<DatagramSocket> transportFactory) {
+                this.transportFactory = transportFactory;
+            }
+
+            @Override
+            Unaddressed self() {
+                return this;
+            }
+
+            /**
+             * Connects: creates the transport, connects it to {@code remote}, performs the
+             * blocking SCTP four-way handshake and returns the connected socket. On failure the
+             * socket and its transport are closed before throwing.
+             *
+             * @param remote  the remote transport address to connect to
+             * @param timeout how long to wait for the handshake to complete
+             * @return the connected socket
+             * @throws IOException                 if creating or connecting the transport fails,
+             *                                     or, as a {@link SocketTimeoutException}, if
+             *                                     the handshake does not complete within
+             *                                     {@code timeout}
+             * @throws AssociationAbortedException if the connection attempt is aborted
+             * @throws InterruptedException        if the calling thread is interrupted while
+             *                                     waiting
+             * @throws NullPointerException        if {@code remote} or {@code timeout} is
+             *                                     {@code null}
+             * @throws IllegalArgumentException    if {@code timeout} is negative or any option
+             *                                     is out of range
+             */
+            public SctpSocket connect(SocketAddress remote, Duration timeout)
+                    throws IOException, AssociationAbortedException, InterruptedException {
+                var socket = build(createTransport(remote));
+                return socket.connectBlocking(timeout);
+            }
+
+            /**
+             * Resumes an association previously captured by {@link SctpSocket#suspend(Duration)}
+             * over a freshly created transport connected to {@code remote}: the socket picks up
+             * exactly where the suspended one stopped.
+             *
+             * @param suspended the suspended association to resume
+             * @param remote    the remote transport address to connect to
+             * @return the resumed socket, connected if {@code suspended} was captured from a
+             *         connected association
+             * @throws IOException              if creating or connecting the transport fails
+             * @throws NullPointerException     if {@code suspended} or {@code remote} is
+             *                                  {@code null}
+             * @throws IllegalArgumentException if any option is out of range
+             */
+            public SctpSocket resume(SuspendedAssociation suspended, SocketAddress remote)
+                    throws IOException {
+                Objects.requireNonNull(suspended, "suspended");
+                var socket = build(createTransport(remote));
+                socket.resumeFromState(suspended);
+                return socket;
+            }
+
+            private Transport createTransport(SocketAddress remote) throws IOException {
+                Objects.requireNonNull(remote, "remote");
+                var socket = transportFactory.get();
+                if (socket == null) {
+                    throw new IllegalArgumentException("the transport factory returned null");
+                }
+                if (socket.isClosed()) {
+                    throw new IllegalArgumentException("the transport factory returned a closed socket");
+                }
+                try {
+                    socket.connect(remote);
+                } catch (Exception exception) {
+                    socket.close();
+                    throw exception;
+                }
+                return new DatagramSocketTransport(socket);
+            }
+        }
+    }
+
+    /**
+     * Returns a handle for one outgoing stream, owning every per-stream operation: sending,
+     * resetting, prioritization and buffer inspection. Handles are cheap, stateless views;
+     * selecting the same stream twice returns equivalent handles.
+     *
+     * @param streamId the stream to select
+     * @return the stream handle
+     * @throws NullPointerException if {@code streamId} is {@code null}
+     */
+    public Stream selectStream(StreamId streamId) {
+        Objects.requireNonNull(streamId, "streamId");
+        return new StreamHandle(streamId);
+    }
+
+    /**
+     * The blocking refinement of {@link SctpStream} returned by
+     * {@link SctpSocket#selectStream(StreamId)}: every send operation blocks while the socket's
+     * send buffer is full, resuming as the peer acknowledges data (backpressure), and
+     * {@link #reset()} blocks for the full RE-CONFIG round-trip. Its
+     * {@linkplain #prepareSend(PayloadProtocolId) send requests} are
+     * {@link SctpSocket.SendRequest}s, which add the streaming and tracked terminals that need a
+     * thread to block.
+     *
+     * <p>Like its socket, this handle is safe to share and use from any number of threads;
+     * blocking operations of different threads proceed independently, serialized only by the
+     * socket's internal lock. Blocked calls throw {@link AssociationAbortedException} if the
+     * association dies while they wait.
+     */
+    public interface Stream extends SctpStream {
+        /**
+         * {@inheritDoc}
+         *
+         * <p>The returned request carries the socket's blocking terminals, including the
+         * streaming and tracked sends.
+         */
+        @Override
+        SctpSocket.SendRequest prepareSend(PayloadProtocolId payloadProtocol);
+
+        @Override
+        Stream setPriority(int priority);
+    }
+
+    /**
+     * The blocking refinement of {@link SctpStream.SendRequest} produced by
+     * {@link Stream#prepareSend(PayloadProtocolId)}: the {@link #send(ByteBuffer)} terminal
+     * blocks while the socket's send buffer is full, and the additional terminals (streaming
+     * from an {@link InputStream}, streaming through an {@link OutputStream} and tracked sends)
+     * tie the calling thread to the message for even longer, which is why they exist only on the
+     * blocking socket.
+     */
+    public interface SendRequest extends SctpStream.SendRequest {
+        @Override
+        SendRequest ordered(boolean ordered);
+
+        @Override
+        SendRequest lifetime(Duration lifetime);
+
+        @Override
+        SendRequest maxRetransmissions(int maxRetransmissions);
+
+        /**
+         * Sends one message whose payload is streamed from {@code payload} until end of stream,
+         * without ever holding the whole payload in memory: the calling thread pumps
+         * fragment-sized reads into the socket, pacing itself on the socket's send buffer, so
+         * memory usage stays bounded by the congestion window while the peer receives a single
+         * message whose size is only bounded by its receive buffer and this socket's configured
+         * maximum message size.
+         *
+         * <p>Streaming sends require an established association whose peer supports the RFC 3758
+         * Partial Reliability Extension: if {@code payload} fails mid-stream, the partially sent
+         * message is abandoned through that machinery (the peer skips it) and the
+         * {@link IOException} is rethrown; the association remains fully usable.
+         *
+         * <p>While a streaming send is producing, fragments of other messages are not
+         * transmitted (message fragments must be contiguous on the wire), so a slow
+         * {@code payload} can stall other senders on this socket for its duration.
+         *
+         * @param payload the stream supplying the payload; read fully until end of stream, but
+         *                not closed
+         * @throws IOException                   if reading {@code payload} fails, or if the
+         *                                       message left the send queue before completing
+         *                                       (its {@linkplain #lifetime(Duration) lifetime}
+         *                                       elapsed, or a stream reset or connection restart
+         *                                       purged it); the partially sent message has been
+         *                                       abandoned when this is thrown
+         * @throws SendException                 if the stream ends with no bytes at all
+         *                                       ({@link SendException.EmptyPayload}), the
+         *                                       payload exceeds the configured maximum message
+         *                                       size ({@link SendException.MessageTooLarge}), or
+         *                                       the socket is shutting down
+         * @throws UnsupportedOperationException if the peer does not support RFC 3758
+         * @throws IllegalStateException         if the association is not established yet
+         * @throws AssociationAbortedException   if the association dies mid-stream
+         * @throws InterruptedException          if the calling thread is interrupted while
+         *                                       blocked
+         */
+        void send(InputStream payload)
+                throws IOException, SendException, AssociationAbortedException,
+                       InterruptedException;
+
+        /**
+         * Sends the message with the configured attributes and blocks until the socket stops
+         * tracking it, reporting its final fate: delivery was acknowledged by the peer, the
+         * message expired, or expiry could not be ruled out. Unlike {@link #send(ByteBuffer)},
+         * which returns when the message is enqueued, this ties the calling thread to the
+         * message until the peer's acknowledgements (or the configured
+         * {@linkplain #lifetime(Duration) lifetime}/{@linkplain #maxRetransmissions(int)
+         * retransmission limits}) decide the outcome.
+         *
+         * @param payload the payload; the remaining bytes are handed over to the socket and must
+         *                not be modified afterwards
+         * @return the message's final fate
+         * @throws SendException               if the message fails validation: the payload is
+         *                                     empty or exceeds the configured maximum message
+         *                                     size, or the socket is shutting down
+         * @throws AssociationAbortedException if the association dies before the outcome is
+         *                                     known
+         * @throws InterruptedException        if the calling thread is interrupted while blocked
+         */
+        SendOutcome sendTracked(ByteBuffer payload)
+                throws SendException, AssociationAbortedException, InterruptedException;
+
+        /**
+         * Opens one message as an {@link OutputStream}: bytes written to the stream are
+         * transmitted as fragments of a single message, and closing the stream marks the end of
+         * the message. This is the push-style counterpart of {@link #send(InputStream)} and
+         * shares its semantics: memory stays bounded by the congestion window, writes block on
+         * the socket's send buffer for backpressure, the peer receives one message on
+         * {@code close()}, and a failure abandons the partially sent message through the
+         * RFC 3758 machinery.
+         *
+         * <p>The returned stream is not thread-safe. Failed writes throw {@link IOException}
+         * (with the underlying {@code SctpException} as the cause, or as an
+         * {@link java.io.InterruptedIOException} when the writer is interrupted); writes and
+         * {@code close()} also fail with an {@link IOException} when the message left the send
+         * queue before completing (its {@linkplain #lifetime(Duration) lifetime} elapsed, or a
+         * stream reset or connection restart purged it). Closing a stream that never wrote a
+         * byte fails, as messages cannot be empty. The stream must be closed to send the final
+         * fragment; abandoning it without closing leaves the message unfinished until the socket
+         * is closed.
+         *
+         * @return the output stream of a new message
+         * @throws SendException                 if the socket is shutting down
+         * @throws UnsupportedOperationException if the peer does not support RFC 3758
+         * @throws IllegalStateException         if the association is not established yet
+         * @throws AssociationAbortedException   if the association is already dead
+         */
+        OutputStream openStream() throws SendException, AssociationAbortedException;
+    }
+
+    /**
+     * Receives the next message, blocking until one arrives.
+     *
+     * <p>The returned message's payload is a read-only buffer lent by the socket: it is valid
+     * only until the next {@code receive} call returns; use-after is undefined. Copy the bytes
+     * out to keep them.
+     *
+     * @return the next received message
+     * @throws AssociationAbortedException if the association is dead or dies while waiting
+     * @throws InterruptedException        if the calling thread is interrupted while waiting
+     */
+    public Message receive() throws AssociationAbortedException, InterruptedException {
+        lock.lock();
+        try {
+            while (true) {
+                var message = engine.nextMessage();
+                if (message.isPresent()) {
+                    // Retrieving a message frees receive-window space and may complete the
+                    // quiescence a suspend(Duration) caller is waiting for
+                    changed.signalAll();
+                    return lentMessage(message.get());
+                }
+                throwIfDeadLocked();
+                changed.await();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Receives the next message, blocking until one arrives or the timeout elapses.
+     *
+     * <p>The returned message's payload follows the same lend contract as {@link #receive()}.
+     *
+     * @param timeout how long to wait for a message
+     * @return the next received message, or {@code null} if none arrived within {@code timeout}
+     * @throws AssociationAbortedException if the association is dead or dies while waiting
+     * @throws InterruptedException        if the calling thread is interrupted while waiting
+     * @throws NullPointerException        if {@code timeout} is {@code null}
+     * @throws IllegalArgumentException    if {@code timeout} is negative
+     */
+    public Message receive(Duration timeout)
+            throws AssociationAbortedException, InterruptedException {
+        var remainingNanos = saturatedNanos(timeout);
+        lock.lock();
+        try {
+            while (true) {
+                var message = engine.nextMessage();
+                if (message.isPresent()) {
+                    changed.signalAll();
+                    return lentMessage(message.get());
+                }
+                throwIfDeadLocked();
+                if (remainingNanos <= 0) {
+                    return null;
+                }
+                remainingNanos = changed.awaitNanos(remainingNanos);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Sends messages, possibly on different streams, with default attributes (ordered, fully
+     * reliable). Equivalent to {@link #send(SequencedCollection)}; build the messages with
+     * {@link SctpStream#message(PayloadProtocolId, ByteBuffer)}.
+     *
+     * @param messages the messages to send, in order
+     * @throws BatchSendException          if one or more messages failed validation; the others
+     *                                     were enqueued
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     * @throws NullPointerException        if {@code messages} or any element is {@code null}
+     */
+    public void send(Message... messages)
+            throws BatchSendException, AssociationAbortedException, InterruptedException {
+        send(List.of(messages));
+    }
+
+    /**
+     * Sends messages, possibly on different streams, with default attributes (ordered, fully
+     * reliable). Messages are enqueued in iteration order and may share packets; the call blocks
+     * whenever the send buffer is full and resumes as the peer acknowledges data (backpressure).
+     *
+     * <p>Validation failures do not stop the batch: every message is attempted, and the failures
+     * are collected into the thrown {@link BatchSendException} with their batch indices;
+     * messages not listed there were enqueued.
+     *
+     * @param messages the messages to send, in order
+     * @throws BatchSendException          if one or more messages failed validation
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     * @throws NullPointerException        if {@code messages} or any element is {@code null}
+     */
+    public void send(SequencedCollection<Message> messages)
+            throws BatchSendException, AssociationAbortedException, InterruptedException {
+        Objects.requireNonNull(messages, "messages");
+        var failures = new ArrayList<BatchSendException.Failure>();
+        var callbacks = new ArrayList<Runnable>();
+        lock.lock();
+        try {
+            var index = 0;
+            for (var message : messages) {
+                Objects.requireNonNull(message, "message");
+                try {
+                    enqueueBlockingLocked(message, SendOptions.defaults(), callbacks);
+                } catch (SendException exception) {
+                    failures.add(new BatchSendException.Failure(index, message, exception));
+                }
+                index++;
+            }
+        } finally {
+            lock.unlock();
+        }
+        runCallbacks(callbacks);
+        if (!failures.isEmpty()) {
+            throw new BatchSendException(failures);
+        }
+    }
+
+    /**
+     * Waits until the association is quiescent (all sent data acknowledged, nothing buffered in
+     * either direction, no stream reset in flight and every received message retrieved), then
+     * captures its state and retires this socket silently: nothing is sent on the wire, the
+     * socket transitions to {@link SocketState#CLOSED}, its transport is closed, and a later
+     * {@link #close()} is an idempotent no-op. The peer keeps the association alive and never
+     * notices; the captured state resumes it (typically in another process) through the
+     * builders' {@code resume(...)} terminals.
+     *
+     * <p>On timeout, the highest-priority blocking condition is thrown as the matching sealed
+     * {@link SuspendException} subtype, checked in the fixed order
+     * {@link SuspendException.NotConnected NotConnected},
+     * {@link SuspendException.SendQueueNotEmpty SendQueueNotEmpty},
+     * {@link SuspendException.DataInFlight DataInFlight},
+     * {@link SuspendException.ReceiveIncomplete ReceiveIncomplete},
+     * {@link SuspendException.StreamResetPending StreamResetPending}; the message lists every
+     * precise reason. A failed suspend is non-destructive: the socket keeps working.
+     *
+     * @param timeout how long to wait for quiescence
+     * @return the captured association state
+     * @throws SuspendException            if the association is not quiescent when the timeout
+     *                                     elapses
+     * @throws AssociationAbortedException if the association is dead or dies while waiting
+     * @throws InterruptedException        if the calling thread is interrupted while waiting
+     * @throws NullPointerException        if {@code timeout} is {@code null}
+     * @throws IllegalArgumentException    if {@code timeout} is negative
+     */
+    public SuspendedAssociation suspend(Duration timeout)
+            throws SuspendException, AssociationAbortedException, InterruptedException {
+        var remainingNanos = saturatedNanos(timeout);
+        SuspendedAssociation state;
+        var callbacks = new ArrayList<Runnable>();
+        lock.lock();
+        try {
+            while (true) {
+                throwIfDeadLocked();
+                advanceEngineClockLocked();
+                if (engine.messagesReadyCount() == 0 && engine.handoverReadiness().isReady()) {
+                    state = engine.handoverStateAndClose();
+                    terminated = true;
+                    dispatchLocked(callbacks);
+                    closed = true;
+                    changed.signalAll();
+                    break;
+                }
+                if (remainingNanos <= 0) {
+                    // Blocking categories are thrown in the documented fixed order, with the
+                    // socket-level receive-incomplete condition slotted into its category
+                    throw Socket.suspendException(
+                            engine.handoverReadiness(),
+                            engine.messagesReadyCount() > 0
+                                    ? "received messages have not been retrieved with receive()"
+                                    : null);
+                }
+                remainingNanos = changed.awaitNanos(remainingNanos);
+            }
+        } finally {
+            lock.unlock();
+        }
+        runCallbacks(callbacks);
+        flushWrites();
+        closeTransportQuietly();
+        return state;
+    }
+
+    /**
+     * Shuts the association down gracefully: all queued data is delivered to the peer, the
+     * SHUTDOWN handshake completes on both sides, and this socket (including its transport) is
+     * closed. Concurrently blocked calls observe the closure as an
+     * {@link AssociationAbortedException}.
+     *
+     * @param timeout how long to wait for the shutdown handshake to complete
+     * @throws SocketTimeoutException      if the shutdown does not complete within
+     *                                     {@code timeout}; the socket keeps shutting down in the
+     *                                     background
+     * @throws AssociationAbortedException if the association is dead or dies during the shutdown
+     * @throws InterruptedException        if the calling thread is interrupted while waiting
+     * @throws NullPointerException        if {@code timeout} is {@code null}
+     * @throws IllegalArgumentException    if {@code timeout} is negative
+     */
+    public void shutdown(Duration timeout)
+            throws SocketTimeoutException, AssociationAbortedException, InterruptedException {
+        var remainingNanos = saturatedNanos(timeout);
+        var callbacks = new ArrayList<Runnable>();
+        lock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            throwIfDeadLocked();
+            advanceEngineClockLocked();
+            engine.shutdown();
+            dispatchLocked(callbacks);
+            while (!closed) {
+                throwIfDeadLocked();
+                if (remainingNanos <= 0) {
+                    throw new SocketTimeoutException("SCTP shutdown did not complete within " + timeout);
+                }
+                remainingNanos = changed.awaitNanos(remainingNanos);
+            }
+            terminated = true;
+            changed.signalAll();
+        } finally {
+            lock.unlock();
+        }
+        runCallbacks(callbacks);
+        flushWrites();
+        closeTransportQuietly();
+    }
+
+    /**
+     * Closes the socket abortively: an ABORT is sent if an association exists, the transport is
+     * closed and the internal threads stop. Concurrently blocked calls observe the closure as an
+     * {@link AssociationAbortedException}. Idempotent, and a no-op after a successful
+     * {@link #suspend(Duration)}; never throws.
+     */
+    @Override
+    public void close() {
+        var callbacks = new ArrayList<Runnable>();
+        lock.lock();
+        try {
+            if (terminated) {
+                return;
+            }
+            terminated = true;
+            if (deathKind == null) {
+                advanceEngineClockLocked();
+                engine.close();
+                dispatchLocked(callbacks);
+            }
+            closed = true;
+            changed.signalAll();
+        } finally {
+            lock.unlock();
+        }
+        runCallbacks(callbacks);
+        flushWrites(); // the ABORT, if one was generated, goes out before the transport closes
+        closeTransportQuietly();
+    }
+
+    /**
+     * Returns the association state: closed, connecting, connected or shutting down.
+     *
+     * @return the association state
+     */
+    public SocketState state() {
+        lock.lock();
+        try {
+            return engine.state();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Returns the latest telemetry snapshot, or an empty optional if the socket is not fully
+     * connected. The facts fixed at connection establishment are reported separately by
+     * {@link #capabilities()}.
+     *
+     * @return the latest metrics
+     */
+    public Optional<Metrics> metrics() {
+        lock.lock();
+        try {
+            return engine.metrics();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Returns the {@linkplain NegotiatedCapabilities capabilities negotiated with the peer}
+     * during connection establishment, or an empty optional until the association is established.
+     * Once reported, the value never changes for the lifetime of the association; the evolving
+     * counters and gauges are reported by {@link #metrics()}.
+     *
+     * @return the negotiated capabilities
+     */
+    public Optional<NegotiatedCapabilities> capabilities() {
+        lock.lock();
+        try {
+            return engine.capabilities();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * The {@link Stream} implementation: a stateless view over the socket for one stream.
+     */
+    private final class StreamHandle implements Stream {
+        private final StreamId streamId;
+
+        private StreamHandle(StreamId streamId) {
+            this.streamId = streamId;
+        }
+
+        @Override
+        public StreamId id() {
+            return streamId;
+        }
+
+        @Override
+        public void send(PayloadProtocolId payloadProtocol, ByteBuffer payload)
+                throws SendException, AssociationAbortedException, InterruptedException {
+            prepareSend(payloadProtocol).send(payload);
+        }
+
+        @Override
+        public SctpSocket.SendRequest prepareSend(PayloadProtocolId payloadProtocol) {
+            Objects.requireNonNull(payloadProtocol, "payloadProtocol");
+            return new SendRequestHandle(streamId, payloadProtocol);
+        }
+
+        @Override
+        public Message message(PayloadProtocolId payloadProtocol, ByteBuffer payload) {
+            return new Message(streamId, payloadProtocol, payload);
+        }
+
+        @Override
+        public void reset()
+                throws ResetStreamsException, AssociationAbortedException, InterruptedException {
+            resetStreamBlocking(streamId);
+        }
+
+        @Override
+        public Stream setPriority(int priority) {
+            lock.lock();
+            try {
+                engine.setStreamPriority(streamId, priority);
+            } finally {
+                lock.unlock();
+            }
+            return this;
+        }
+
+        @Override
+        public int priority() {
+            lock.lock();
+            try {
+                return engine.streamPriority(streamId);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        public int bufferedAmount() {
+            lock.lock();
+            try {
+                return engine.bufferedAmount(streamId);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        public String toString() {
+            return "SctpStream[" + streamId.value() + "]";
+        }
+    }
+
+    /**
+     * The {@link SendRequest} implementation.
+     */
+    private final class SendRequestHandle implements SendRequest {
+        private final StreamId streamId;
+        private final PayloadProtocolId payloadProtocol;
+        private boolean ordered = true;
+        private Duration lifetime;
+        private int maxRetransmissions = -1;
+
+        private SendRequestHandle(StreamId streamId, PayloadProtocolId payloadProtocol) {
+            this.streamId = streamId;
+            this.payloadProtocol = payloadProtocol;
+        }
+
+        @Override
+        public SendRequest ordered(boolean ordered) {
+            this.ordered = ordered;
+            return this;
+        }
+
+        @Override
+        public SendRequest lifetime(Duration lifetime) {
+            Objects.requireNonNull(lifetime, "lifetime");
+            if (lifetime.isNegative()) {
+                throw new IllegalArgumentException("lifetime must not be negative: " + lifetime);
+            }
+            this.lifetime = lifetime;
+            return this;
+        }
+
+        @Override
+        public SendRequest maxRetransmissions(int maxRetransmissions) {
+            if (maxRetransmissions < 0 || maxRetransmissions > 0xFFFF) {
+                throw new IllegalArgumentException(
+                        "maxRetransmissions must be an unsigned 16-bit integer: " + maxRetransmissions);
+            }
+            this.maxRetransmissions = maxRetransmissions;
+            return this;
+        }
+
+        private SendOptions.Builder engineOptions() {
+            var builder = SendOptions.builder().unordered(!ordered);
+            if (lifetime != null) {
+                builder.lifetime(lifetime);
+            }
+            if (maxRetransmissions >= 0) {
+                builder.maxRetransmissions(maxRetransmissions);
+            }
+            return builder;
+        }
+
+        @Override
+        public void send(ByteBuffer payload)
+                throws SendException, AssociationAbortedException, InterruptedException {
+            Objects.requireNonNull(payload, "payload");
+            var message = new Message(streamId, payloadProtocol, payload);
+            var callbacks = new ArrayList<Runnable>();
+            lock.lock();
+            try {
+                enqueueBlockingLocked(message, engineOptions().build(), callbacks);
+            } finally {
+                lock.unlock();
+            }
+            runCallbacks(callbacks);
+        }
+
+        @Override
+        public void send(InputStream payload)
+                throws IOException, SendException, AssociationAbortedException,
+                       InterruptedException {
+            Objects.requireNonNull(payload, "payload");
+            sendStreamingBlocking(streamId, payloadProtocol, engineOptions().build(), payload);
+        }
+
+        @Override
+        public SendOutcome sendTracked(ByteBuffer payload)
+                throws SendException, AssociationAbortedException, InterruptedException {
+            Objects.requireNonNull(payload, "payload");
+            return sendTrackedBlocking(
+                    new Message(streamId, payloadProtocol, payload), this::engineOptions);
+        }
+
+        @Override
+        public OutputStream openStream() throws SendException, AssociationAbortedException {
+            return new MessageOutputStream(
+                    startStreaming(streamId, payloadProtocol, engineOptions().build()));
+        }
+    }
+
+    /**
+     * Enqueues one message, blocking while the send buffer is full. Must be called with the lock
+     * held; dispatches generated events.
+     *
+     * @param message   the message to enqueue
+     * @param options   the engine send options
+     * @param callbacks collects the user callbacks to run once the lock is released
+     * @throws SendException               if the message fails validation
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     */
+    private void enqueueBlockingLocked(Message message, SendOptions options,
+                                       List<Runnable> callbacks)
+            throws SendException, AssociationAbortedException, InterruptedException {
+        while (true) {
+            throwIfDeadLocked();
+            if (hasSendCapacityLocked(message.streamId())) {
+                advanceEngineClockLocked();
+                try {
+                    engine.send(message, options);
+                } catch (SendException.ResourceExhaustion _) {
+                    // Raced with data produced by our own enqueues in this batch: wait for space
+                    dispatchLocked(callbacks);
+                    changed.await();
+                    continue;
+                }
+                dispatchLocked(callbacks);
+                return;
+            }
+            changed.await();
+        }
+    }
+
+    /**
+     * Returns whether the engine would accept one more message on the given stream, mirroring
+     * the resource-exhaustion checks of the engine's send validation. Used to block <em>before</em>
+     * submitting, so rejected attempts do not spam error events.
+     *
+     * @param streamId the stream the message would be sent on
+     * @return true if the engine has capacity for one more message
+     */
+    private boolean hasSendCapacityLocked(StreamId streamId) {
+        var options = engine.options();
+        return engine.totalBufferedAmount() < options.maxSendBufferSize()
+                && engine.bufferedAmount(streamId) < options.perStreamSendQueueLimit();
+    }
+
+    /**
+     * Sends one message and blocks until its lifecycle ends, mapping the observed lifecycle
+     * events to a {@link SendOutcome}. The lifecycle id used for correlation is internal and
+     * fresh for every attempt.
+     *
+     * @param message        the message to send
+     * @param optionsFactory supplies the engine options builder of the request (re-read per
+     *                       attempt, as retries need a fresh lifecycle id)
+     * @return the message's final fate
+     * @throws SendException               if the message fails validation
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     */
+    private SendOutcome sendTrackedBlocking(Message message,
+                                            Supplier<SendOptions.Builder> optionsFactory)
+            throws SendException, AssociationAbortedException, InterruptedException {
+        var callbacks = new ArrayList<Runnable>();
+        try {
+            lock.lock();
+            try {
+                while (true) {
+                    throwIfDeadLocked();
+                    if (!hasSendCapacityLocked(message.streamId())) {
+                        changed.await();
+                        continue;
+                    }
+                    var id = nextLifecycleId++;
+                    var tracker = new TrackedSend();
+                    trackedSends.put(id, tracker);
+                    advanceEngineClockLocked();
+                    try {
+                        engine.send(message,
+                                optionsFactory.get().lifecycleId(LifecycleId.of(id)).build());
+                    } catch (SendException.ResourceExhaustion _) {
+                        trackedSends.remove(id);
+                        dispatchLocked(callbacks);
+                        changed.await();
+                        continue;
+                    } catch (SendException exception) {
+                        trackedSends.remove(id);
+                        dispatchLocked(callbacks);
+                        throw exception;
+                    }
+                    dispatchLocked(callbacks);
+                    while (!tracker.done) {
+                        throwIfDeadLocked();
+                        changed.await();
+                    }
+                    if (tracker.delivered) {
+                        return SendOutcome.DELIVERED;
+                    }
+                    if (tracker.expired) {
+                        return SendOutcome.EXPIRED;
+                    }
+                    return SendOutcome.MAYBE_EXPIRED;
+                }
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            runCallbacks(callbacks);
+        }
+    }
+
+    /**
+     * Resets one outgoing stream and blocks for the RE-CONFIG round-trip.
+     *
+     * @param streamId the stream to reset
+     * @throws ResetStreamsException       if the reset cannot be requested or the peer denied it
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     */
+    private void resetStreamBlocking(StreamId streamId)
+            throws ResetStreamsException, AssociationAbortedException, InterruptedException {
+        var waiter = new ResetWaiter(streamId);
+        var callbacks = new ArrayList<Runnable>();
+        try {
+            lock.lock();
+            try {
+                throwIfDeadLocked();
+                advanceEngineClockLocked();
+                engine.resetStreams(List.of(streamId));
+                resetWaiters.add(waiter);
+                dispatchLocked(callbacks);
+                while (waiter.success == null) {
+                    throwIfDeadLocked();
+                    changed.await();
+                }
+                if (!waiter.success) {
+                    throw new ResetStreamsException.Failed();
+                }
+            } finally {
+                resetWaiters.remove(waiter);
+                lock.unlock();
+            }
+        } finally {
+            runCallbacks(callbacks);
+        }
+    }
+
+    /**
+     * Starts a streaming send.
+     *
+     * @param streamId        the stream to send on
+     * @param payloadProtocol the payload protocol identifier
+     * @param options         the engine send options
+     * @return the engine's streaming handle
+     * @throws SendException               if the socket is shutting down
+     * @throws AssociationAbortedException if the association is dead
+     */
+    private SendQueue.StreamingMessage startStreaming(StreamId streamId,
+                                                      PayloadProtocolId payloadProtocol,
+                                                      SendOptions options)
+            throws SendException, AssociationAbortedException {
+        lock.lock();
+        try {
+            throwIfDeadLocked();
+            advanceEngineClockLocked();
+            return engine.startStreamingSend(streamId, payloadProtocol, options);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Streams one message from an input stream: reads fragment-sized chunks ahead by one, so the
+     * final chunk is always delivered together with the end-of-message marker, and pushes them
+     * into the engine gated on send-buffer space.
+     *
+     * @param streamId        the stream to send on
+     * @param payloadProtocol the payload protocol identifier
+     * @param options         the engine send options
+     * @param payload         the payload source
+     * @throws IOException                 if reading {@code payload} fails; the partial message
+     *                                     is abandoned first
+     * @throws SendException               if validation fails (empty payload, size limit,
+     *                                     shutting down)
+     * @throws AssociationAbortedException if the association is dead or dies mid-stream
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     */
+    private void sendStreamingBlocking(StreamId streamId, PayloadProtocolId payloadProtocol,
+                                       SendOptions options, InputStream payload)
+            throws IOException, SendException, AssociationAbortedException, InterruptedException {
+        var handle = startStreaming(streamId, payloadProtocol, options);
+        try {
+            var pending = payload.readNBytes(streamingChunkSize);
+            while (pending.length == streamingChunkSize) {
+                var next = payload.readNBytes(streamingChunkSize);
+                if (next.length == 0) {
+                    break;
+                }
+                if (!pushStreamingBlocking(handle, pending)) {
+                    throw abandonedMidStream();
+                }
+                pending = next;
+            }
+            if (!finishStreamingBlocking(handle, pending)) {
+                throw abandonedMidStream();
+            }
+        } catch (Throwable throwable) {
+            abandonStreamingQuietly(handle);
+            throw throwable;
+        }
+    }
+
+    /**
+     * Returns the exception reporting that a streaming message silently left the send queue
+     * before completing (it expired, or was purged by a stream reset or a connection restart),
+     * so the streaming senders never report success for a message the peer will not receive.
+     *
+     * @return the exception for the streaming sender to throw
+     */
+    private static IOException abandonedMidStream() {
+        return new IOException("the streaming message was abandoned before completion: "
+                + "it expired, or was purged by a stream reset or a connection restart");
+    }
+
+    /**
+     * Pushes one chunk of a streaming message, blocking while the message's
+     * pushed-but-unproduced bytes are above the streaming high-water mark (that gate is what
+     * bounds the memory of a streaming send).
+     *
+     * @param handle the engine's streaming handle
+     * @param chunk  the bytes to push; handed over to the engine
+     * @return true if the chunk was accepted, false if the message is no longer enqueued
+     * @throws SendException               if the pushed bytes would exceed the maximum message
+     *                                     size (the message is abandoned by the engine first)
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     */
+    private boolean pushStreamingBlocking(SendQueue.StreamingMessage handle, byte[] chunk)
+            throws SendException, AssociationAbortedException, InterruptedException {
+        var callbacks = new ArrayList<Runnable>();
+        try {
+            lock.lock();
+            try {
+                while (true) {
+                    throwIfDeadLocked();
+                    if (!handle.isActive()) {
+                        return false;
+                    }
+                    if (hasStreamingCapacityLocked(handle)) {
+                        advanceEngineClockLocked();
+                        engine.pushStreamingSend(handle, chunk);
+                        dispatchLocked(callbacks);
+                        return true;
+                    }
+                    changed.await();
+                }
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            runCallbacks(callbacks);
+        }
+    }
+
+    /**
+     * Completes a streaming message with its final chunk, under the same gating as
+     * {@link #pushStreamingBlocking(SendQueue.StreamingMessage, byte[])}.
+     *
+     * @param handle     the engine's streaming handle
+     * @param finalChunk the final bytes; may only be empty when nothing was pushed at all, which
+     *                   the engine rejects as an empty message
+     * @return true if the message was completed, false if it is no longer enqueued
+     * @throws SendException               if the message is empty or the final bytes would
+     *                                     exceed the maximum message size
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     */
+    private boolean finishStreamingBlocking(SendQueue.StreamingMessage handle, byte[] finalChunk)
+            throws SendException, AssociationAbortedException, InterruptedException {
+        var callbacks = new ArrayList<Runnable>();
+        try {
+            lock.lock();
+            try {
+                while (true) {
+                    throwIfDeadLocked();
+                    if (!handle.isActive()) {
+                        return false;
+                    }
+                    if (hasStreamingCapacityLocked(handle)) {
+                        advanceEngineClockLocked();
+                        engine.finishStreamingSend(handle, finalChunk);
+                        dispatchLocked(callbacks);
+                        return true;
+                    }
+                    changed.await();
+                }
+            } finally {
+                lock.unlock();
+            }
+        } finally {
+            runCallbacks(callbacks);
+        }
+    }
+
+    /**
+     * Returns whether a streaming send may push one more chunk: the message's own
+     * pushed-but-unproduced bytes are under the streaming high-water mark. That gate is what
+     * bounds the memory of a streaming send, and it deliberately looks at nothing but the
+     * message itself: gating on the stream's or the socket's whole buffered amount would
+     * deadlock, as bytes enqueued behind the unfinished streaming message (which pins its
+     * stream's FIFO, and the round-robin scheduler once mid-production) can only drain after
+     * the very pushes the gate would be blocking.
+     *
+     * @param handle the engine's streaming handle
+     * @return true if one more chunk may be pushed
+     */
+    private boolean hasStreamingCapacityLocked(SendQueue.StreamingMessage handle) {
+        return handle.unproducedBytes() < streamingHighWaterMark;
+    }
+
+    /**
+     * Abandons a streaming message, ignoring the socket's death: used on the failure paths of
+     * the streaming senders, where the original failure is the exception that matters.
+     *
+     * @param handle the engine's streaming handle
+     */
+    private void abandonStreamingQuietly(SendQueue.StreamingMessage handle) {
+        var callbacks = new ArrayList<Runnable>();
+        lock.lock();
+        try {
+            if (deathKind == null && !closed) {
+                advanceEngineClockLocked();
+                engine.abandonStreamingSend(handle);
+                dispatchLocked(callbacks);
+            }
+        } finally {
+            lock.unlock();
+        }
+        runCallbacks(callbacks);
+    }
+
+    /**
+     * The {@link OutputStream} returned by {@link SendRequest#openStream()}: buffers
+     * up to one fragment and pushes it into the streaming machinery when more bytes arrive, so
+     * the buffer is never empty after the first write and {@code close()} always has final bytes
+     * to mark the end of the message with.
+     */
+    private final class MessageOutputStream extends OutputStream {
+        private final SendQueue.StreamingMessage handle;
+        private final byte[] buffer;
+        private int count;
+        private boolean failed;
+        private boolean streamClosed;
+
+        private MessageOutputStream(SendQueue.StreamingMessage handle) {
+            this.handle = handle;
+            this.buffer = new byte[streamingChunkSize];
+        }
+
+        @Override
+        public void write(int value) throws IOException {
+            write(new byte[]{(byte) value}, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            Objects.checkFromIndexSize(offset, length, bytes.length);
+            ensureOpen();
+            while (length > 0) {
+                if (count == buffer.length) {
+                    pushBuffer();
+                }
+                var copied = Math.min(length, buffer.length - count);
+                System.arraycopy(bytes, offset, buffer, count, copied);
+                count += copied;
+                offset += copied;
+                length -= copied;
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (streamClosed || failed) {
+                return;
+            }
+            streamClosed = true;
+            boolean completed;
+            try {
+                completed = finishStreamingBlocking(handle, Arrays.copyOf(buffer, count));
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                abandon();
+                throw (IOException) new InterruptedIOException(
+                        "interrupted while completing the message").initCause(exception);
+            } catch (SendException | AssociationAbortedException exception) {
+                abandon();
+                throw new IOException("failed to complete the message", exception);
+            }
+            if (!completed) {
+                abandon();
+                throw abandonedMidStream();
+            }
+        }
+
+        private void pushBuffer() throws IOException {
+            var chunk = Arrays.copyOf(buffer, count);
+            count = 0;
+            boolean accepted;
+            try {
+                accepted = pushStreamingBlocking(handle, chunk);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                abandon();
+                throw (IOException) new InterruptedIOException(
+                        "interrupted while writing the message").initCause(exception);
+            } catch (SendException | AssociationAbortedException exception) {
+                abandon();
+                throw new IOException("failed to write the message", exception);
+            }
+            if (!accepted) {
+                abandon();
+                throw abandonedMidStream();
+            }
+        }
+
+        private void ensureOpen() throws IOException {
+            if (streamClosed || failed) {
+                throw new IOException("message stream is closed");
+            }
+        }
+
+        private void abandon() {
+            failed = true;
+            abandonStreamingQuietly(handle);
+        }
+    }
+
+    /**
+     * Starts the internal threads, initiates the SCTP handshake and blocks until connected. On
+     * failure the socket is closed before the exception propagates.
+     *
+     * @param timeout how long to wait for the handshake
+     * @return this socket, connected
+     * @throws IOException                 as {@link SocketTimeoutException} if the handshake
+     *                                     does not complete in time
+     * @throws AssociationAbortedException if the connection attempt is aborted
+     * @throws InterruptedException        if the calling thread is interrupted while waiting
+     */
+    private SctpSocket connectBlocking(Duration timeout)
+            throws IOException, AssociationAbortedException, InterruptedException {
+        var remainingNanos = saturatedNanos(timeout);
+        try {
+            startThreads();
+            var callbacks = new ArrayList<Runnable>();
+            lock.lock();
+            try {
+                advanceEngineClockLocked();
+                engine.connect();
+                dispatchLocked(callbacks);
+                while (!connected) {
+                    throwIfDeadLocked();
+                    if (remainingNanos <= 0) {
+                        throw new SocketTimeoutException(
+                                "SCTP handshake did not complete within " + timeout);
+                    }
+                    remainingNanos = changed.awaitNanos(remainingNanos);
+                }
+            } finally {
+                lock.unlock();
+            }
+            runCallbacks(callbacks);
+            return this;
+        } catch (Throwable throwable) {
+            close();
+            throw throwable;
+        }
+    }
+
+    /**
+     * Restores a captured association state into the fresh engine and starts the internal
+     * threads.
+     *
+     * @param state the captured association state
+     */
+    private void resumeFromState(SuspendedAssociation state) {
+        var callbacks = new ArrayList<Runnable>();
+        lock.lock();
+        try {
+            engine.restoreFromState(state);
+            dispatchLocked(callbacks);
+        } finally {
+            lock.unlock();
+        }
+        runCallbacks(callbacks);
+        startThreads();
+    }
+
+    /**
+     * Starts the reader, timer and writer virtual threads.
+     */
+    private void startThreads() {
+        Thread.ofVirtual().name("sctp-reader").start(this::readLoop);
+        Thread.ofVirtual().name("sctp-timer").start(this::timerLoop);
+        Thread.ofVirtual().name("sctp-writer").start(this::writeLoop);
+    }
+
+    /**
+     * The reader thread: blocks on the transport, feeds packets to the engine and dispatches the
+     * generated events. Exits when the transport fails or the socket terminates; a transport
+     * failure while the association is alive kills the association.
+     */
+    private void readLoop() {
+        while (true) {
+            byte[] packet;
+            try {
+                packet = transport.read();
+            } catch (IOException exception) {
+                onTransportFailure("transport read failed: " + exception);
+                return;
+            }
+            if (packet == null) {
+                onTransportFailure("transport reached end of stream");
+                return;
+            }
+            if (packet.length == 0) {
+                // A zero-length datagram is legal on UDP but can never be an SCTP packet: drop
+                // it as non-SCTP noise instead of raising a parse error (and a warning log
+                // line) per datagram
+                continue;
+            }
+            var callbacks = new ArrayList<Runnable>();
+            lock.lock();
+            try {
+                if (terminated || deathKind != null) {
+                    return;
+                }
+                advanceEngineClockLocked();
+                engine.handleInput(packet);
+                dispatchLocked(callbacks);
+            } finally {
+                lock.unlock();
+            }
+            runCallbacks(callbacks);
+        }
+    }
+
+    /**
+     * The writer thread: waits until packets are queued for the transport and writes them
+     * without holding the socket lock, so callers that generate packets and then keep waiting
+     * under the lock (a blocked connect, send or shutdown) never depend on their own thread to
+     * write, and a transport whose write blocks cannot freeze the socket. Exits when the socket
+     * terminates or dies with nothing left to write.
+     */
+    private void writeLoop() {
+        while (true) {
+            lock.lock();
+            try {
+                while (pendingWrites.isEmpty()) {
+                    if (terminated || deathKind != null) {
+                        return;
+                    }
+                    changed.await();
+                }
+            } catch (InterruptedException _) {
+                return; // Asked to stop
+            } finally {
+                lock.unlock();
+            }
+            flushWrites();
+        }
+    }
+
+    /**
+     * The timer thread: sleeps until the engine's next timeout (or a state change that may move
+     * it), advances the engine clock and dispatches whatever the expired timers generated.
+     */
+    private void timerLoop() {
+        lock.lock();
+        try {
+            while (!terminated && deathKind == null) {
+                var timeout = engine.pollTimeout();
+                var nowNanos = Math.max(0, System.nanoTime() - epochNanos);
+                var waitNanos = timeout.nanos() == Long.MAX_VALUE
+                        ? Long.MAX_VALUE
+                        : timeout.nanos() - nowNanos;
+                if (waitNanos > 0) {
+                    changed.awaitNanos(waitNanos);
+                    if (terminated || deathKind != null) {
+                        return;
+                    }
+                }
+                var callbacks = new ArrayList<Runnable>();
+                advanceEngineClockLocked();
+                dispatchLocked(callbacks);
+                if (!callbacks.isEmpty()) {
+                    lock.unlock();
+                    try {
+                        runCallbacks(callbacks);
+                    } finally {
+                        lock.lock();
+                    }
+                }
+            }
+        } catch (InterruptedException _) {
+            // Asked to stop
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Marks the association dead because the transport failed, unless the socket was already
+     * terminated (in which case the failure is the expected consequence of closing it).
+     *
+     * @param reason a description of the failure
+     */
+    private void onTransportFailure(String reason) {
+        var died = false;
+        lock.lock();
+        try {
+            if (!terminated && deathKind == null) {
+                deathKind = ErrorKind.NOT_CONNECTED;
+                deathReason = reason;
+                changed.signalAll();
+                died = true;
+            }
+        } finally {
+            lock.unlock();
+        }
+        if (died) {
+            // The socket owns the failed transport: release it right away instead of leaking
+            // it until the user gets around to close()
+            closeTransportQuietly();
+        }
+    }
+
+    /**
+     * Drains and handles every event generated by the engine (packets to the write queue,
+     * everything else to its consumer) and wakes every waiter, including the writer thread and
+     * receivers (the engine may have reassembled messages, which stay queued inside it, counted
+     * against the advertised receive window, until a {@code receive} call retrieves them). Must
+     * be called with the lock held after any engine interaction.
+     *
+     * @param callbacks collects the user callbacks to run once the lock is released
+     */
+    private void dispatchLocked(List<Runnable> callbacks) {
+        for (var polled = engine.pollEvent(); polled.isPresent(); polled = engine.pollEvent()) {
+            switch (polled.get()) {
+                case SocketEvent.SendPacket(byte[] packet) -> pendingWrites.addLast(packet);
+                case SocketEvent.Connected() -> connected = true;
+                case SocketEvent.Closed() -> closed = true;
+                case SocketEvent.Aborted(ErrorKind kind, String message) -> {
+                    if (deathKind == null) {
+                        deathKind = kind;
+                        deathReason = message;
+                        // The association is dead and the socket owns its transport: release
+                        // the transport (and with it the parked reader thread) right away
+                        // instead of leaking both until the user gets around to close()
+                        callbacks.add(this::closeTransportQuietly);
+                    }
+                }
+                case SocketEvent.ConnectionRestarted() -> LOGGER.log(
+                        System.Logger.Level.INFO, "SCTP connection restarted by the peer");
+                case SocketEvent.Error(ErrorKind kind, String message) -> LOGGER.log(
+                        System.Logger.Level.WARNING, "SCTP error ({0}): {1}", kind, message);
+                case SocketEvent.BufferedAmountLow _, SocketEvent.TotalBufferedAmountLow _ -> {
+                    // Send waiters are woken by the unconditional signal below
+                }
+                case SocketEvent.StreamsResetPerformed(List<StreamId> streams) ->
+                        completeResetWaitersLocked(streams, true);
+                case SocketEvent.StreamsResetFailed(List<StreamId> streams) ->
+                        completeResetWaitersLocked(streams, false);
+                case SocketEvent.IncomingStreamsReset(List<StreamId> streams) -> {
+                    if (onIncomingStreamsReset != null) {
+                        List<SctpStream> handles = streams.stream()
+                                .map(id -> (SctpStream) new StreamHandle(id))
+                                .toList();
+                        callbacks.add(() -> onIncomingStreamsReset.accept(handles));
+                    }
+                }
+                case SocketEvent.Lifecycle lifecycle -> handleLifecycleLocked(lifecycle);
+            }
+        }
+        changed.signalAll();
+    }
+
+    /**
+     * Returns a received message honoring the public receive contract: the payload is a
+     * read-only view of the engine's buffer (the lend contract) and the message carries the
+     * handle of the stream it arrived on.
+     *
+     * @param message the message produced by the engine
+     * @return the message with a read-only payload and its stream handle
+     */
+    private Message lentMessage(Message message) {
+        var payload = message.payload();
+        return new Message(
+                message.streamId(),
+                message.payloadProtocol(),
+                payload.isReadOnly() ? payload : payload.asReadOnlyBuffer(),
+                new StreamHandle(message.streamId()));
+    }
+
+    /**
+     * Writes the queued packets to the transport in FIFO order, without holding the socket lock,
+     * so a blocking transport write never freezes the socket; concurrent flushers are serialized
+     * by {@link #writeLock}, which preserves the queue order. A write failure while the
+     * association is alive kills the association.
+     */
+    private void flushWrites() {
+        writeLock.lock();
+        try {
+            while (true) {
+                byte[] packet;
+                lock.lock();
+                try {
+                    packet = pendingWrites.pollFirst();
+                } finally {
+                    lock.unlock();
+                }
+                if (packet == null) {
+                    return;
+                }
+                try {
+                    transport.write(packet);
+                } catch (IOException exception) {
+                    lock.lock();
+                    try {
+                        pendingWrites.clear();
+                        if (!terminated && deathKind == null) {
+                            deathKind = ErrorKind.NOT_CONNECTED;
+                            deathReason = "transport write failed: " + exception;
+                        }
+                        changed.signalAll();
+                    } finally {
+                        lock.unlock();
+                    }
+                    return;
+                }
+            }
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    /**
+     * Records a lifecycle event against its tracked send, if any, completing the tracker on the
+     * terminal {@code End} event.
+     *
+     * @param lifecycle the lifecycle event
+     */
+    private void handleLifecycleLocked(SocketEvent.Lifecycle lifecycle) {
+        var tracker = trackedSends.get(lifecycle.id().value());
+        if (tracker == null) {
+            return;
+        }
+        switch (lifecycle) {
+            case SocketEvent.Lifecycle.FullySent _ -> {
+                // Informational: the outcome is decided by the events below
+            }
+            case SocketEvent.Lifecycle.Delivered _ -> tracker.delivered = true;
+            case SocketEvent.Lifecycle.Expired _ -> tracker.expired = true;
+            case SocketEvent.Lifecycle.MaybeExpired _ -> {
+                // Recorded implicitly: neither delivered nor expired maps to MAYBE_EXPIRED
+            }
+            case SocketEvent.Lifecycle.End _ -> {
+                tracker.done = true;
+                trackedSends.remove(lifecycle.id().value());
+            }
+        }
+    }
+
+    /**
+     * Completes every reset waiter whose stream is contained in the event's stream list.
+     *
+     * @param streams the streams of the reset event
+     * @param success whether the reset was performed or failed
+     */
+    private void completeResetWaitersLocked(List<StreamId> streams, boolean success) {
+        for (var waiter : resetWaiters) {
+            if (waiter.success == null && streams.contains(waiter.streamId)) {
+                waiter.success = success;
+            }
+        }
+    }
+
+    /**
+     * Runs the user callbacks collected during a dispatch. Must be called without holding the
+     * lock; callback failures are logged, never propagated.
+     *
+     * @param callbacks the callbacks to run
+     */
+    private static void runCallbacks(List<Runnable> callbacks) {
+        for (var callback : callbacks) {
+            try {
+                callback.run();
+            } catch (Throwable throwable) {
+                LOGGER.log(System.Logger.Level.WARNING,
+                        "an SCTP socket callback failed", throwable);
+            }
+        }
+    }
+
+    /**
+     * Throws if the association is dead: aborted, failed or closed.
+     *
+     * @throws AssociationAbortedException always, when the association is dead
+     */
+    private void throwIfDeadLocked() throws AssociationAbortedException {
+        if (deathKind != null) {
+            throw new AssociationAbortedException(deathKind, deathReason);
+        }
+        if (closed || terminated) {
+            throw new AssociationAbortedException(ErrorKind.NOT_CONNECTED, "socket is closed");
+        }
+    }
+
+    /**
+     * Advances the engine's virtual clock to the current instant on the socket's nanoTime-based
+     * timeline, firing any due timers. Must be called with the lock held before other engine
+     * interactions.
+     */
+    private void advanceEngineClockLocked() {
+        engine.advanceTime(new SocketTime(Math.max(0, System.nanoTime() - epochNanos)));
+    }
+
+    /**
+     * Closes the transport, swallowing errors: used on the teardown paths where the socket is
+     * already closing.
+     */
+    private void closeTransportQuietly() {
+        try {
+            transport.close();
+        } catch (IOException exception) {
+            LOGGER.log(System.Logger.Level.DEBUG, "failed to close the SCTP transport", exception);
+        }
+    }
+
+    /**
+     * Validates a timeout and converts it to nanoseconds, saturating at {@link Long#MAX_VALUE}.
+     *
+     * @param timeout the timeout to convert
+     * @return the timeout in nanoseconds
+     */
+    private static long saturatedNanos(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must not be negative: " + timeout);
+        }
+        try {
+            return timeout.toNanos();
+        } catch (ArithmeticException _) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /**
+     * The lifecycle observations of one tracked send; guarded by the socket lock.
+     */
+    private static final class TrackedSend {
+        boolean delivered;
+        boolean expired;
+        boolean done;
+    }
+
+    /**
+     * A blocked stream reset call; guarded by the socket lock.
+     */
+    private static final class ResetWaiter {
+        final StreamId streamId;
+        Boolean success;
+
+        ResetWaiter(StreamId streamId) {
+            this.streamId = streamId;
+        }
+    }
+
+    /**
+     * The internal transport abstraction: a datagram pipe moving whole packets.
+     */
+    private interface Transport {
+        /**
+         * Reads one datagram, blocking until one arrives.
+         *
+         * @return the datagram's bytes, or {@code null} on an orderly end of stream
+         * @throws IOException if the transport fails or is closed
+         */
+        byte[] read() throws IOException;
+
+        /**
+         * Writes one datagram.
+         *
+         * @param packet the datagram's bytes
+         * @throws IOException if the transport fails or is closed
+         */
+        void write(byte[] packet) throws IOException;
+
+        /**
+         * Closes the transport, unblocking a concurrently blocked {@link #read()}.
+         *
+         * @throws IOException if closing fails
+         */
+        void close() throws IOException;
+    }
+
+    /**
+     * The transport over a connected {@link DatagramSocket}.
+     */
+    private static final class DatagramSocketTransport implements Transport {
+        private final DatagramSocket socket;
+        private final byte[] receiveBuffer;
+
+        private DatagramSocketTransport(DatagramSocket socket) {
+            this.socket = socket;
+            this.receiveBuffer = new byte[MAX_DATAGRAM_SIZE];
+        }
+
+        @Override
+        public byte[] read() throws IOException {
+            while (true) {
+                var packet = new DatagramPacket(receiveBuffer, receiveBuffer.length);
+                try {
+                    socket.receive(packet);
+                } catch (java.net.PortUnreachableException _) {
+                    // A transient ICMP port-unreachable hint (e.g. the peer's transport briefly
+                    // closed, or restarting). SCTP has its own liveness and retransmission
+                    // handling, so keep reading instead of killing the association.
+                    continue;
+                }
+                return Arrays.copyOfRange(receiveBuffer, 0, packet.getLength());
+            }
+        }
+
+        @Override
+        public void write(byte[] packet) throws IOException {
+            try {
+                socket.send(new DatagramPacket(packet, packet.length));
+            } catch (java.net.PortUnreachableException _) {
+                // Treated as packet loss: SCTP retransmits on its own timers
+            }
+        }
+
+        @Override
+        public void close() {
+            socket.close();
+        }
+    }
+
+    /**
+     * The transport over a {@link ByteChannel} that moves one datagram per read/write.
+     */
+    private static final class ByteChannelTransport implements Transport {
+        private final ByteChannel channel;
+        private final ByteBuffer receiveBuffer;
+
+        private ByteChannelTransport(ByteChannel channel) {
+            this.channel = channel;
+            this.receiveBuffer = ByteBuffer.allocate(MAX_DATAGRAM_SIZE);
+        }
+
+        @Override
+        public byte[] read() throws IOException {
+            receiveBuffer.clear();
+            var read = channel.read(receiveBuffer);
+            if (read < 0) {
+                return null;
+            }
+            return Arrays.copyOfRange(receiveBuffer.array(), 0, receiveBuffer.position());
+        }
+
+        @Override
+        public void write(byte[] packet) throws IOException {
+            var buffer = ByteBuffer.wrap(packet);
+            while (buffer.hasRemaining()) {
+                channel.write(buffer);
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            channel.close();
+        }
+    }
+}

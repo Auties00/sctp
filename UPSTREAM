@@ -1,0 +1,8 @@
+# The upstream dcSCTP commit this library is synced to.
+#
+# Upstream repository: https://github.com/webrtc/dcsctp
+# When porting a newer upstream release, review every change between this commit and the new
+# target, apply the behavioral fixes to the matching classes and tests, then update this file.
+#
+# repository                          commit                                    date        crate version
+https://github.com/webrtc/dcsctp     d6779789c5b2992c502553a7673fe23e6032b15a  2026-07-07  0.1.13 plus unreleased changes

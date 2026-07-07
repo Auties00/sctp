@@ -1,0 +1,5 @@
+sctp
+Copyright 2026 Alessandro Autiero
+
+This product is a Java port of dcSCTP (https://github.com/webrtc/dcsctp),
+Copyright 2025-2026 The dcSCTP Authors, licensed under the Apache License, Version 2.0.
