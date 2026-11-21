@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.SequencedCollection;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -68,13 +69,27 @@ import java.util.random.RandomGenerator;
  * and used through plain blocking calls; there is no listener interface and no event loop to
  * drive.
  *
- * <p><strong>Threading model.</strong> Internally the socket runs three
- * {@linkplain Thread#ofVirtual() virtual threads}: a reader that blocks on the transport and feeds
- * received packets to the protocol engine, a timer that sleeps until the engine's next timeout,
- * and a writer that hands generated packets to the transport. No platform threads are created and
- * no executors are exposed. All state is guarded by one internal lock (never held across a
- * transport read or write, so a slow transport cannot freeze the socket), making every method
- * safe to call from any thread, including virtual threads belonging to the caller.
+ * <p><strong>Threading model.</strong> Internally the socket runs three threads: a reader that
+ * blocks on the transport and feeds received packets to the protocol engine, a timer that sleeps
+ * until the engine's next timeout, and a writer that hands generated packets to the transport.
+ * They are {@linkplain Thread#ofVirtual() virtual threads} unless a
+ * {@linkplain Builder#threadFactory(ThreadFactory) thread factory} is configured, in which case
+ * all three come from it; no executors are exposed. All state is guarded by one internal lock
+ * (never held across a transport read or write, so a slow transport cannot freeze the socket),
+ * making every method safe to call from any thread, including virtual threads belonging to the
+ * caller.
+ *
+ * <p><strong>Notifications.</strong> What the peer or the passage of time causes (the peer
+ * resetting streams, a stream's buffered amount falling to its low threshold, a non-fatal
+ * protocol error) is delivered to the optional handlers registered on the builder. Handlers run
+ * on whichever thread processed the event (usually the reader or the timer), after the socket's
+ * lock is released, so they may call back into the socket; packet processing waits for them, so
+ * they should not block for long.
+ *
+ * <p><strong>Logging.</strong> The socket logs through {@link System.Logger}: the normal events
+ * of an association (a handshake collision, a duplicated chunk, a restart, a non-fatal protocol
+ * error) at {@code DEBUG}, and only a failure of one of the caller's handlers at
+ * {@code WARNING}.
  *
  * <p><strong>Blocking semantics.</strong> {@link #receive()} blocks until a message arrives;
  * send operations validate synchronously and block while the send buffer is full, resuming as the
@@ -115,7 +130,7 @@ public final class SctpSocket implements AutoCloseable {
 
     private final Socket engine;
     private final Transport transport;
-    private final Consumer<List<SctpStream>> onIncomingStreamsReset;
+    private final Hooks hooks;
     private final ReentrantLock lock;
     private final Condition changed;
 
@@ -168,11 +183,18 @@ public final class SctpSocket implements AutoCloseable {
     private ErrorKind deathKind;
     private String deathReason;
 
+    /**
+     * The error cause codes of the ABORT chunk that ended the association, empty when it did not
+     * end because of a received ABORT chunk; guarded by {@link #lock}.
+     */
+    private List<Integer> deathCauseCodes;
+
     private SctpSocket(String name, SctpOptions options, RandomGenerator random,
-                       Transport transport, Consumer<List<SctpStream>> onIncomingStreamsReset) {
+                       Transport transport, Hooks hooks) {
         this.engine = new Socket(name, options, random);
         this.transport = transport;
-        this.onIncomingStreamsReset = onIncomingStreamsReset;
+        this.hooks = hooks;
+        this.deathCauseCodes = List.of();
         this.lock = new ReentrantLock();
         this.changed = lock.newCondition();
         this.pendingWrites = new ArrayDeque<>();
@@ -214,6 +236,21 @@ public final class SctpSocket implements AutoCloseable {
             throw new IllegalArgumentException("datagram channel must be connected");
         }
         return new Builder.Addressed(new ByteChannelTransport(channel));
+    }
+
+    /**
+     * Starts building a socket over an already-addressed {@link PacketTransport}, which hands
+     * whole datagrams to the socket without the copy a {@link ByteChannel} read makes: each
+     * received buffer is given to the socket, and each sent packet is lent to the transport for
+     * the duration of the call.
+     *
+     * @param transport the transport; it must be open
+     * @return an addressed builder over {@code transport}
+     * @throws NullPointerException if {@code transport} is {@code null}
+     */
+    public static Builder.Addressed builder(PacketTransport transport) {
+        Objects.requireNonNull(transport, "transport");
+        return new Builder.Addressed(new PacketTransportAdapter(transport));
     }
 
     /**
@@ -284,6 +321,10 @@ public final class SctpSocket implements AutoCloseable {
         private String name;
         private RandomGenerator random;
         private Consumer<List<SctpStream>> onIncomingStreamsReset;
+        private Consumer<SctpStream> onBufferedAmountLow;
+        private Runnable onTotalBufferedAmountLow;
+        private Consumer<SocketEvent.Error> onError;
+        private ThreadFactory threadFactory;
 
         private Builder() {
             this.options = SctpOptions.builder();
@@ -330,6 +371,72 @@ public final class SctpSocket implements AutoCloseable {
          */
         public B onIncomingStreamsReset(Consumer<List<SctpStream>> handler) {
             this.onIncomingStreamsReset = Objects.requireNonNull(handler, "handler");
+            return self();
+        }
+
+        /**
+         * Registers the handler invoked when a stream's buffered amount falls from above its
+         * {@linkplain Stream#setBufferedAmountLowThreshold(int) low threshold} to at or below
+         * it, once per such crossing; raising a stream's threshold to or above its buffered
+         * amount counts as a crossing too. The handler receives the stream's handle and runs like
+         * the {@linkplain #onIncomingStreamsReset(Consumer) stream reset handler}: without the
+         * socket's lock, on the thread that processed the acknowledgement (or, for a threshold
+         * change, on the thread that changed it).
+         *
+         * @param handler the handler of per-stream buffered-amount-low crossings
+         * @return this builder
+         * @throws NullPointerException if {@code handler} is {@code null}
+         */
+        public B onBufferedAmountLow(Consumer<SctpStream> handler) {
+            this.onBufferedAmountLow = Objects.requireNonNull(handler, "handler");
+            return self();
+        }
+
+        /**
+         * Registers the handler invoked when the buffered amount of every stream together falls
+         * from above the {@linkplain #totalBufferedAmountLowThreshold(int) total low threshold}
+         * to at or below it, once per such crossing. It runs like
+         * {@link #onBufferedAmountLow(Consumer)}.
+         *
+         * @param handler the handler of total buffered-amount-low crossings
+         * @return this builder
+         * @throws NullPointerException if {@code handler} is {@code null}
+         */
+        public B onTotalBufferedAmountLow(Runnable handler) {
+            this.onTotalBufferedAmountLow = Objects.requireNonNull(handler, "handler");
+            return self();
+        }
+
+        /**
+         * Registers the handler invoked for every non-fatal error the association reports: a
+         * packet that fails to parse or carries the wrong verification tag, a chunk that arrives
+         * in the wrong state, or an ERROR chunk from the peer. The association stays usable
+         * after each of them, so by default they are only logged, at {@code DEBUG}; the handler
+         * lets the caller count or surface them. It runs like
+         * {@link #onBufferedAmountLow(Consumer)}.
+         *
+         * @param handler the handler of non-fatal errors
+         * @return this builder
+         * @throws NullPointerException if {@code handler} is {@code null}
+         */
+        public B onError(Consumer<SocketEvent.Error> handler) {
+            this.onError = Objects.requireNonNull(handler, "handler");
+            return self();
+        }
+
+        /**
+         * Sets the factory of the socket's three internal threads (reader, timer and writer).
+         * The terminals create the threads with {@link ThreadFactory#newThread(Runnable)} and
+         * start them; a factory that returns {@code null} makes the terminal fail with an
+         * {@link IllegalStateException}. By default the threads are virtual threads named
+         * {@code sctp-reader}, {@code sctp-timer} and {@code sctp-writer}.
+         *
+         * @param threadFactory the factory of the internal threads
+         * @return this builder
+         * @throws NullPointerException if {@code threadFactory} is {@code null}
+         */
+        public B threadFactory(ThreadFactory threadFactory) {
+            this.threadFactory = Objects.requireNonNull(threadFactory, "threadFactory");
             return self();
         }
 
@@ -782,7 +889,8 @@ public final class SctpSocket implements AutoCloseable {
         SctpSocket build(Transport transport) {
             var random = this.random != null ? this.random : strongRandom();
             return new SctpSocket(name, options.build(), random, transport,
-                    onIncomingStreamsReset);
+                    new Hooks(threadFactory, onIncomingStreamsReset, onBufferedAmountLow,
+                            onTotalBufferedAmountLow, onError));
         }
 
         private static RandomGenerator strongRandom() {
@@ -995,6 +1103,48 @@ public final class SctpSocket implements AutoCloseable {
 
         @Override
         Stream setPriority(int priority);
+
+        /**
+         * Sets the threshold at or below which this stream's {@linkplain #bufferedAmount()
+         * buffered amount} is considered low: whenever the buffered amount falls from above the
+         * threshold to at or below it, the builder's
+         * {@linkplain Builder#onBufferedAmountLow(Consumer) buffered-amount-low handler} is
+         * invoked once. Raising the threshold to or above a buffered amount that was above the
+         * old threshold counts as such a fall. The initial value is the
+         * {@linkplain Builder#defaultStreamBufferedAmountLowThreshold(int) default stream
+         * threshold}.
+         *
+         * @param bytes the threshold, in bytes, not negative
+         * @return this stream, for chaining
+         * @throws IllegalArgumentException if {@code bytes} is negative
+         */
+        Stream setBufferedAmountLowThreshold(int bytes);
+
+        /**
+         * Returns the threshold at or below which this stream's buffered amount is considered
+         * low.
+         *
+         * @return the threshold, in bytes
+         * @see #setBufferedAmountLowThreshold(int)
+         */
+        int bufferedAmountLowThreshold();
+
+        /**
+         * Blocks until this stream's {@linkplain #bufferedAmount() buffered amount} is at or
+         * below {@code bytes}, or {@code timeout} elapses. The wait is woken by the socket's own
+         * progress (acknowledgements, expirations, resets), never by polling.
+         *
+         * @param bytes   the buffered amount to wait for, in bytes, not negative
+         * @param timeout how long to wait at most
+         * @return {@code true} if the buffered amount is at or below {@code bytes},
+         *         {@code false} if {@code timeout} elapsed first
+         * @throws AssociationAbortedException if the association is dead or dies while waiting
+         * @throws InterruptedException        if the calling thread is interrupted while waiting
+         * @throws NullPointerException        if {@code timeout} is {@code null}
+         * @throws IllegalArgumentException    if {@code bytes} or {@code timeout} is negative
+         */
+        boolean awaitBufferedAmount(int bytes, Duration timeout)
+                throws AssociationAbortedException, InterruptedException;
     }
 
     /**
@@ -1042,6 +1192,29 @@ public final class SctpSocket implements AutoCloseable {
          * @throws AssociationAbortedException if the association is dead
          */
         boolean trySend(ByteBuffer payload) throws SendException, AssociationAbortedException;
+
+        /**
+         * Sends the message with the configured attributes, waiting at most {@code timeout} for
+         * room in the send buffer: the bounded counterpart of {@link #send(ByteBuffer)}, which
+         * waits as long as it takes, and of {@link #trySend(ByteBuffer)}, which never waits. The
+         * wait is woken by the socket's own progress (the peer's acknowledgements), never by
+         * polling. A zero timeout behaves as {@link #trySend(ByteBuffer)}.
+         *
+         * @param payload the payload; the remaining bytes are handed over to the socket when the
+         *                message is accepted and must not be modified afterwards
+         * @param timeout how long to wait for room at most
+         * @return true if the message was accepted into the send buffer, false if the buffer had
+         *         no room for it within {@code timeout}
+         * @throws SendException               if the message fails validation, as
+         *                                     {@link #trySend(ByteBuffer)} reports it
+         * @throws AssociationAbortedException if the association is dead or dies while waiting
+         * @throws InterruptedException        if the calling thread is interrupted while waiting
+         * @throws NullPointerException        if {@code payload} or {@code timeout} is
+         *                                     {@code null}
+         * @throws IllegalArgumentException    if {@code timeout} is negative
+         */
+        boolean trySend(ByteBuffer payload, Duration timeout)
+                throws SendException, AssociationAbortedException, InterruptedException;
 
         /**
          * Sends one message whose payload is streamed from {@code payload} until end of stream,
@@ -1512,6 +1685,57 @@ public final class SctpSocket implements AutoCloseable {
         }
 
         @Override
+        public Stream setBufferedAmountLowThreshold(int bytes) {
+            if (bytes < 0) {
+                throw new IllegalArgumentException("bytes must not be negative: " + bytes);
+            }
+            var callbacks = new ArrayList<Runnable>();
+            lock.lock();
+            try {
+                engine.setBufferedAmountLowThreshold(streamId, bytes);
+                dispatchLocked(callbacks);
+            } finally {
+                lock.unlock();
+            }
+            runCallbacks(callbacks);
+            return this;
+        }
+
+        @Override
+        public int bufferedAmountLowThreshold() {
+            lock.lock();
+            try {
+                return engine.bufferedAmountLowThreshold(streamId);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        public boolean awaitBufferedAmount(int bytes, Duration timeout)
+                throws AssociationAbortedException, InterruptedException {
+            if (bytes < 0) {
+                throw new IllegalArgumentException("bytes must not be negative: " + bytes);
+            }
+            var remainingNanos = saturatedNanos(timeout);
+            lock.lock();
+            try {
+                while (true) {
+                    if (engine.bufferedAmount(streamId) <= bytes) {
+                        return true;
+                    }
+                    throwIfDeadLocked();
+                    if (remainingNanos <= 0) {
+                        return false;
+                    }
+                    remainingNanos = changed.awaitNanos(remainingNanos);
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
         public String toString() {
             return "SctpStream[" + streamId.value() + "]";
         }
@@ -1599,6 +1823,34 @@ public final class SctpSocket implements AutoCloseable {
             }
             runCallbacks(callbacks);
             return accepted;
+        }
+
+        @Override
+        public boolean trySend(ByteBuffer payload, Duration timeout)
+                throws SendException, AssociationAbortedException, InterruptedException {
+            Objects.requireNonNull(payload, "payload");
+            var remainingNanos = saturatedNanos(timeout);
+            var message = new Message(streamId, payloadProtocol, payload);
+            var options = engineOptions().build();
+            var callbacks = new ArrayList<Runnable>();
+            try {
+                lock.lock();
+                try {
+                    while (true) {
+                        if (enqueueOnceLocked(message, options, callbacks)) {
+                            return true;
+                        }
+                        if (remainingNanos <= 0) {
+                            return false;
+                        }
+                        remainingNanos = changed.awaitNanos(remainingNanos);
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            } finally {
+                runCallbacks(callbacks);
+            }
         }
 
         @Override
@@ -2156,12 +2408,38 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
-     * Starts the reader, timer and writer virtual threads.
+     * Starts the reader, timer and writer threads, from the configured factory or as virtual
+     * threads. All three are created before any is started, so a factory that fails leaves no
+     * thread running.
+     *
+     * @throws IllegalStateException if the configured factory returns {@code null}
      */
     private void startThreads() {
-        Thread.ofVirtual().name("sctp-reader").start(this::readLoop);
-        Thread.ofVirtual().name("sctp-timer").start(this::timerLoop);
-        Thread.ofVirtual().name("sctp-writer").start(this::writeLoop);
+        var reader = newThread("sctp-reader", this::readLoop);
+        var timer = newThread("sctp-timer", this::timerLoop);
+        var writer = newThread("sctp-writer", this::writeLoop);
+        reader.start();
+        timer.start();
+        writer.start();
+    }
+
+    /**
+     * Creates one internal thread, unstarted.
+     *
+     * @param name the name of the default virtual thread
+     * @param task the thread's body
+     * @return the thread
+     * @throws IllegalStateException if the configured factory returns {@code null}
+     */
+    private Thread newThread(String name, Runnable task) {
+        if (hooks.threadFactory() == null) {
+            return Thread.ofVirtual().name(name).unstarted(task);
+        }
+        var thread = hooks.threadFactory().newThread(task);
+        if (thread == null) {
+            throw new IllegalStateException("the thread factory returned null");
+        }
+        return thread;
     }
 
     /**
@@ -2313,6 +2591,7 @@ public final class SctpSocket implements AutoCloseable {
                     if (deathKind == null) {
                         deathKind = kind;
                         deathReason = message;
+                        deathCauseCodes = engine.abortCauseCodes();
                         // The association is dead and the socket owns its transport: release
                         // the transport (and with it the parked reader thread) right away
                         // instead of leaking both until the user gets around to close()
@@ -2320,22 +2599,40 @@ public final class SctpSocket implements AutoCloseable {
                     }
                 }
                 case SocketEvent.ConnectionRestarted() -> LOGGER.log(
-                        System.Logger.Level.INFO, "SCTP connection restarted by the peer");
-                case SocketEvent.Error(ErrorKind kind, String message) -> LOGGER.log(
-                        System.Logger.Level.WARNING, "SCTP error ({0}): {1}", kind, message);
-                case SocketEvent.BufferedAmountLow _, SocketEvent.TotalBufferedAmountLow _ -> {
+                        System.Logger.Level.DEBUG, "SCTP connection restarted by the peer");
+                case SocketEvent.Error error -> {
+                    LOGGER.log(System.Logger.Level.DEBUG, "SCTP error ({0}): {1}",
+                            error.kind(), error.message());
+                    var handler = hooks.onError();
+                    if (handler != null) {
+                        callbacks.add(() -> handler.accept(error));
+                    }
+                }
+                case SocketEvent.BufferedAmountLow(StreamId stream) -> {
                     // Send waiters are woken by the unconditional signal below
+                    var handler = hooks.onBufferedAmountLow();
+                    if (handler != null) {
+                        var handle = new StreamHandle(stream);
+                        callbacks.add(() -> handler.accept(handle));
+                    }
+                }
+                case SocketEvent.TotalBufferedAmountLow _ -> {
+                    var handler = hooks.onTotalBufferedAmountLow();
+                    if (handler != null) {
+                        callbacks.add(handler);
+                    }
                 }
                 case SocketEvent.StreamsResetPerformed(List<StreamId> streams) ->
                         completeResetWaitersLocked(streams, true);
                 case SocketEvent.StreamsResetFailed(List<StreamId> streams) ->
                         completeResetWaitersLocked(streams, false);
                 case SocketEvent.IncomingStreamsReset(List<StreamId> streams) -> {
-                    if (onIncomingStreamsReset != null) {
+                    var handler = hooks.onIncomingStreamsReset();
+                    if (handler != null) {
                         List<SctpStream> handles = streams.stream()
                                 .map(id -> (SctpStream) new StreamHandle(id))
                                 .toList();
-                        callbacks.add(() -> onIncomingStreamsReset.accept(handles));
+                        callbacks.add(() -> handler.accept(handles));
                     }
                 }
                 case SocketEvent.Lifecycle lifecycle -> handleLifecycleLocked(lifecycle);
@@ -2456,7 +2753,7 @@ public final class SctpSocket implements AutoCloseable {
                 callback.run();
             } catch (Throwable throwable) {
                 LOGGER.log(System.Logger.Level.WARNING,
-                        "an SCTP socket callback failed", throwable);
+                        "an SCTP socket handler failed", throwable);
             }
         }
     }
@@ -2468,7 +2765,7 @@ public final class SctpSocket implements AutoCloseable {
      */
     private void throwIfDeadLocked() throws AssociationAbortedException {
         if (deathKind != null) {
-            throw new AssociationAbortedException(deathKind, deathReason);
+            throw new AssociationAbortedException(deathKind, deathReason, deathCauseCodes);
         }
         if (closed || terminated) {
             throw new AssociationAbortedException(ErrorKind.NOT_CONNECTED, "socket is closed");
@@ -2512,6 +2809,25 @@ public final class SctpSocket implements AutoCloseable {
         } catch (ArithmeticException _) {
             return Long.MAX_VALUE;
         }
+    }
+
+    /**
+     * The optional collaborators a builder hands to its socket.
+     *
+     * @param threadFactory            the factory of the internal threads, or {@code null} for
+     *                                 named virtual threads
+     * @param onIncomingStreamsReset   the handler of peer stream resets, or {@code null}
+     * @param onBufferedAmountLow      the handler of per-stream buffered-amount-low crossings, or
+     *                                 {@code null}
+     * @param onTotalBufferedAmountLow the handler of total buffered-amount-low crossings, or
+     *                                 {@code null}
+     * @param onError                  the handler of non-fatal errors, or {@code null}
+     */
+    private record Hooks(ThreadFactory threadFactory,
+                         Consumer<List<SctpStream>> onIncomingStreamsReset,
+                         Consumer<SctpStream> onBufferedAmountLow,
+                         Runnable onTotalBufferedAmountLow,
+                         Consumer<SocketEvent.Error> onError) {
     }
 
     /**
@@ -2603,6 +2919,44 @@ public final class SctpSocket implements AutoCloseable {
         @Override
         public void close() {
             socket.close();
+        }
+    }
+
+    /**
+     * The transport over a {@link PacketTransport}: received buffers are used without a copy
+     * when their backing array is exactly the datagram, and sent packets are wrapped, never
+     * copied.
+     */
+    private static final class PacketTransportAdapter implements Transport {
+        private final PacketTransport transport;
+
+        private PacketTransportAdapter(PacketTransport transport) {
+            this.transport = transport;
+        }
+
+        @Override
+        public byte[] read() throws IOException {
+            var buffer = transport.receive();
+            if (buffer == null) {
+                return null;
+            }
+            if (buffer.hasArray() && buffer.arrayOffset() == 0 && buffer.position() == 0
+                    && buffer.limit() == buffer.array().length) {
+                return buffer.array();
+            }
+            var packet = new byte[buffer.remaining()];
+            buffer.get(packet);
+            return packet;
+        }
+
+        @Override
+        public void write(byte[] packet) throws IOException {
+            transport.send(ByteBuffer.wrap(packet));
+        }
+
+        @Override
+        public void close() throws IOException {
+            transport.close();
         }
     }
 

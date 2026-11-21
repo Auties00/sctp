@@ -54,6 +54,26 @@ public sealed interface ErrorCause extends Tlv
     }
 
     /**
+     * Returns the cause code of an error cause (RFC 9260, section 3.3.10): the {@code TYPE} of a
+     * recognized cause, or the code an {@link UnknownErrorCause} carries.
+     *
+     * @param cause the error cause
+     * @return the cause code, an unsigned 16-bit value
+     */
+    static int codeOf(ErrorCause cause) {
+        return switch (cause) {
+            case UnrecognizedChunkErrorCause _ -> UnrecognizedChunkErrorCause.TYPE;
+            case NoUserDataErrorCause _ -> NoUserDataErrorCause.TYPE;
+            case CookieReceivedWhileShuttingDownErrorCause _ ->
+                    CookieReceivedWhileShuttingDownErrorCause.TYPE;
+            case UserInitiatedAbortErrorCause _ -> UserInitiatedAbortErrorCause.TYPE;
+            case ProtocolViolationErrorCause _ -> ProtocolViolationErrorCause.TYPE;
+            case MissingMandatoryParameterErrorCause _ -> MissingMandatoryParameterErrorCause.TYPE;
+            case UnknownErrorCause unknown -> unknown.type();
+        };
+    }
+
+    /**
      * Parses a sequence of error causes: the
      * {@link Tlv#parseSequence(byte[], int, int, Tlv.Parser)} read loop with
      * {@link #parse(RawParameter)} as the leaf factory.

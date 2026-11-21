@@ -212,14 +212,14 @@ final class ConnectHandler {
                 //   This usually indicates an initialization collision, i.e., each endpoint is
                 //   attempting, at about the same time, to establish an association with the other
                 //   endpoint.
-                LOGGER.log(System.Logger.Level.INFO,
+                LOGGER.log(System.Logger.Level.DEBUG,
                         "Received Init indicating simultaneous connections");
                 myVerificationTag = verificationTag;
                 myInitialTsn = initialTsn;
                 tieTag = 0;
             }
             case State.CookieEchoed(_, _, var initialTsn, var verificationTag, _) -> {
-                LOGGER.log(System.Logger.Level.INFO,
+                LOGGER.log(System.Logger.Level.DEBUG,
                         "Received Init indicating simultaneous connections");
                 myVerificationTag = verificationTag;
                 myInitialTsn = initialTsn;
@@ -325,7 +325,7 @@ final class ConnectHandler {
             //   COOKIE-WAIT or CLOSED state, the endpoint SHOULD discard the INIT ACK chunk. An
             //   unexpected INIT ACK chunk usually indicates the processing of an old or duplicated
             //   INIT chunk.
-            LOGGER.log(System.Logger.Level.INFO, "Received INIT_ACK in unexpected state");
+            LOGGER.log(System.Logger.Level.DEBUG, "Received INIT_ACK in unexpected state");
             return;
         }
 
@@ -496,7 +496,7 @@ final class ConnectHandler {
             //
             //   At any state other than COOKIE-ECHOED, an endpoint SHOULD silently discard a
             //   received COOKIE ACK chunk.
-            LOGGER.log(System.Logger.Level.WARNING,
+            LOGGER.log(System.Logger.Level.DEBUG,
                     "Received COOKIE_ACK not in COOKIE_ECHOED state");
             return;
         }
@@ -505,7 +505,7 @@ final class ConnectHandler {
         association.state(new State.Established(tcb));
 
         association.heartbeat.interval.start(now);
-        LOGGER.log(System.Logger.Level.INFO, "Socket is connected!");
+        LOGGER.log(System.Logger.Level.DEBUG, "Socket is connected");
         association.events.add(new SocketEvent.Connected());
         association.sendBufferedPackets(now);
     }

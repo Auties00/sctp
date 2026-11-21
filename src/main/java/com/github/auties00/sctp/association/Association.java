@@ -26,6 +26,7 @@ import com.github.auties00.sctp.packet.SctpPacket;
 import com.github.auties00.sctp.transmit.SendQueue;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.random.RandomGenerator;
@@ -102,6 +103,12 @@ final class Association {
      * creation time of the socket.
      */
     private SocketTime now;
+
+    /**
+     * The error cause codes of the last ABORT chunk received from the peer, in the order the
+     * chunk carried them; empty until one is received.
+     */
+    List<Integer> abortCauseCodes = List.of();
 
     /**
      * The connection establishment handler.

@@ -56,6 +56,7 @@ import com.github.auties00.sctp.packet.chunk.ShutdownChunk;
 import com.github.auties00.sctp.packet.chunk.ShutdownCompleteChunk;
 import com.github.auties00.sctp.packet.SkippedStream;
 import com.github.auties00.sctp.packet.chunk.UnknownChunk;
+import com.github.auties00.sctp.packet.cause.ErrorCause;
 import com.github.auties00.sctp.packet.cause.UnrecognizedChunkErrorCause;
 import com.github.auties00.sctp.packet.cause.UserInitiatedAbortErrorCause;
 
@@ -154,7 +155,29 @@ public final class Socket implements AutoCloseable {
         var reason = chunk.errorCauses().stream()
                 .map(Object::toString)
                 .collect(Collectors.joining(","));
+        association.abortCauseCodes = chunk.errorCauses().stream()
+                .map(ErrorCause::codeOf)
+                .toList();
         association.internalClose(ErrorKind.PEER_REPORTED, reason);
+    }
+
+    /**
+     * Returns the association core, for the tests of this package that inspect its state.
+     *
+     * @return the association core
+     */
+    Association association() {
+        return association;
+    }
+
+    /**
+     * Returns the error cause codes of the ABORT chunk received from the peer that closed the
+     * association, in the order the chunk carried them; empty when no such chunk was received.
+     *
+     * @return the unmodifiable list of cause codes
+     */
+    public List<Integer> abortCauseCodes() {
+        return association.abortCauseCodes;
     }
 
     /**
