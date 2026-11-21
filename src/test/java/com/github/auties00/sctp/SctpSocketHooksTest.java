@@ -182,11 +182,16 @@ class SctpSocketHooksTest {
     }
 
     @Test
-    @DisplayName("a factory that returns null fails the terminal")
+    @DisplayName("a factory that returns null fails every terminal and closes the transport")
     void nullThreadFactory() {
-        var pipe = PipeEnd.pair();
+        var connecting = PipeEnd.pair();
         assertThrows(IllegalStateException.class,
-                () -> builder(pipe[0], "A").threadFactory(_ -> null).connect(TIMEOUT));
+                () -> builder(connecting[0], "A").threadFactory(_ -> null).connect(TIMEOUT));
+        assertTrue(connecting[0].closed);
+        var listening = PipeEnd.pair();
+        assertThrows(IllegalStateException.class,
+                () -> builder(listening[0], "A").threadFactory(_ -> null).unconnected());
+        assertTrue(listening[0].closed);
     }
 
     @Test

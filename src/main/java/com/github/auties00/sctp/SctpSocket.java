@@ -954,7 +954,7 @@ public final class SctpSocket implements AutoCloseable {
              */
             public SctpSocket unconnected() {
                 var socket = build(transport);
-                socket.startThreads();
+                socket.startThreadsOrClose();
                 return socket;
             }
 
@@ -2404,7 +2404,22 @@ public final class SctpSocket implements AutoCloseable {
             lock.unlock();
         }
         runCallbacks(callbacks);
-        startThreads();
+        startThreadsOrClose();
+    }
+
+    /**
+     * Starts the internal threads, closing the socket (and its transport) if they cannot be
+     * created.
+     *
+     * @throws IllegalStateException if the configured factory returns {@code null}
+     */
+    private void startThreadsOrClose() {
+        try {
+            startThreads();
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
+        }
     }
 
     /**

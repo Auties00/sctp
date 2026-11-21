@@ -88,9 +88,22 @@ stream.reset();                             // RFC 6525, blocks for the RE-CONFI
 ```
 
 The socket is safe to call from any thread (including your own virtual threads) and internally
-runs on three virtual threads of its own (a transport reader, a timer, and a transport writer).
+runs on three threads of its own (a transport reader, a timer, and a transport writer): virtual
+threads by default, or threads of the `ThreadFactory` given to the builder's `threadFactory`.
 If the association dies,
-every blocked and subsequent call throws `AssociationAbortedException`.
+every blocked and subsequent call throws `AssociationAbortedException`, whose `causeCodes()` list
+the error causes of the peer's ABORT (`12` for a user-initiated abort).
+
+What the peer or the passage of time causes is delivered to optional builder handlers, run after
+the socket's lock is released: `onIncomingStreamsReset`, `onBufferedAmountLow` (a stream's buffered
+amount fell to the threshold set with `setBufferedAmountLowThreshold`, once per fall),
+`onTotalBufferedAmountLow` and `onError` (non-fatal protocol errors, otherwise only logged at
+`DEBUG`). Producers that pace themselves can also block with `stream.awaitBufferedAmount(bytes,
+timeout)` or `prepareSend(ppid).trySend(payload, timeout)`, both woken by acknowledgements.
+
+A transport that already holds each received datagram in a buffer of its own (a DTLS engine)
+implements `PacketTransport` and passes it to `SctpSocket.builder(PacketTransport)`: received
+buffers are handed to the socket without the copies a `ByteChannel` read makes.
 
 When this library should own the transport addressing too, hand the builder a transport factory
 instead and pass the remote address to the terminal:
