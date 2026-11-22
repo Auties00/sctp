@@ -92,7 +92,9 @@ runs on three threads of its own (a transport reader, a timer, and a transport w
 threads by default, or threads of the `ThreadFactory` given to the builder's `threadFactory`.
 If the association dies,
 every blocked and subsequent call throws `AssociationAbortedException`, whose `causeCodes()` list
-the error causes of the peer's ABORT (`12` for a user-initiated abort).
+the error causes of the peer's ABORT (`12` for a user-initiated abort), and whose `isShutdown()`
+tells an association either side ended gracefully with `shutdown` from one that was aborted or
+failed.
 
 What the peer or the passage of time causes is delivered to optional builder handlers, run after
 the socket's lock is released: `onIncomingStreamsReset`, `onBufferedAmountLow` (a stream's buffered
