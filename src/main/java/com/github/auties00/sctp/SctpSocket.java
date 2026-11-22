@@ -177,6 +177,13 @@ public final class SctpSocket implements AutoCloseable {
     private boolean terminated;
 
     /**
+     * Whether the association ended through the graceful SHUTDOWN procedure, started by either
+     * side, rather than by {@link #close()} or {@link #suspend(Duration)}; guarded by
+     * {@link #lock}.
+     */
+    private boolean shutDown;
+
+    /**
      * The category and reason of the error that ended the association, or {@code null} kind while
      * the association is alive; guarded by {@link #lock}.
      */
@@ -1497,7 +1504,8 @@ public final class SctpSocket implements AutoCloseable {
      * Shuts the association down gracefully: all queued data is delivered to the peer, the
      * SHUTDOWN handshake completes on both sides, and this socket (including its transport) is
      * closed. Concurrently blocked calls observe the closure as an
-     * {@link AssociationAbortedException}.
+     * {@link AssociationAbortedException} whose {@link AssociationAbortedException#isShutdown()}
+     * is {@code true}, as calls on the peer's socket do once the handshake completes there.
      *
      * @param timeout how long to wait for the shutdown handshake to complete
      * @throws SocketTimeoutException      if the shutdown does not complete within
@@ -2601,7 +2609,14 @@ public final class SctpSocket implements AutoCloseable {
             switch (polled.get()) {
                 case SocketEvent.SendPacket(byte[] packet) -> pendingWrites.addLast(packet);
                 case SocketEvent.Connected() -> connected = true;
-                case SocketEvent.Closed() -> closed = true;
+                case SocketEvent.Closed() -> {
+                    // close() and suspend() terminate the socket before driving the engine, so a
+                    // Closed event seen while the socket is live ends a SHUTDOWN handshake
+                    if (!terminated) {
+                        shutDown = true;
+                    }
+                    closed = true;
+                }
                 case SocketEvent.Aborted(ErrorKind kind, String message) -> {
                     if (deathKind == null) {
                         deathKind = kind;
@@ -2774,16 +2789,21 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
-     * Throws if the association is dead: aborted, failed or closed.
+     * Throws if the association is dead: aborted, failed, closed or shut down.
      *
-     * @throws AssociationAbortedException always, when the association is dead
+     * @throws AssociationAbortedException always, when the association is dead; it reports
+     *                                     {@linkplain AssociationAbortedException#isShutdown() a
+     *                                     shutdown} when the SHUTDOWN procedure ended it
      */
     private void throwIfDeadLocked() throws AssociationAbortedException {
         if (deathKind != null) {
             throw new AssociationAbortedException(deathKind, deathReason, deathCauseCodes);
         }
         if (closed || terminated) {
-            throw new AssociationAbortedException(ErrorKind.NOT_CONNECTED, "socket is closed");
+            throw shutDown
+                    ? new AssociationAbortedException(ErrorKind.NOT_CONNECTED,
+                    "the association was shut down", List.of(), true)
+                    : new AssociationAbortedException(ErrorKind.NOT_CONNECTED, "socket is closed");
         }
     }
 

@@ -22,8 +22,9 @@ import java.util.Objects;
 /**
  * Thrown by a blocking socket operation when the association dies while the operation is in
  * progress or before it could start: the association was aborted (by either peer, for example
- * after too many retransmissions or an {@code ABORT} chunk), the socket was closed, or the
- * underlying transport failed.
+ * after too many retransmissions or an {@code ABORT} chunk), the socket was closed, the
+ * underlying transport failed, or the association ended through the graceful {@code SHUTDOWN}
+ * procedure, which {@link #isShutdown()} tells apart from the others.
  *
  * <p>The {@linkplain #kind() error kind} categorizes what ended the association and
  * {@link #getMessage()} carries the precise reason. When the peer ended the association with an
@@ -46,6 +47,11 @@ public final class AssociationAbortedException extends SctpException {
      * chunk carried them.
      */
     private final List<Integer> causeCodes;
+
+    /**
+     * Whether the association ended through the graceful SHUTDOWN procedure.
+     */
+    private final boolean shutdown;
 
     /**
      * Creates the exception for an association that did not end because of an ABORT chunk
@@ -72,9 +78,31 @@ public final class AssociationAbortedException extends SctpException {
      * @throws IllegalArgumentException if a cause code is not an unsigned 16-bit value
      */
     public AssociationAbortedException(ErrorKind kind, String reason, List<Integer> causeCodes) {
+        this(kind, reason, causeCodes, false);
+    }
+
+    /**
+     * Creates the exception, stating whether the association ended through the graceful SHUTDOWN
+     * procedure.
+     *
+     * @param kind       the category of the error that ended the association
+     * @param reason     a description of what ended the association, used as the exception
+     *                   message
+     * @param causeCodes the error cause codes of the ABORT chunk that ended the association, each
+     *                   an unsigned 16-bit value, empty when there were none; copied
+     * @param shutdown   whether the association ended through the graceful SHUTDOWN procedure
+     *                   (RFC 9260, section 9.2), started by either side, rather than by an abort,
+     *                   a local {@code close()} or a failure
+     * @throws NullPointerException     if {@code kind} or {@code causeCodes} or one of its
+     *                                  elements is {@code null}
+     * @throws IllegalArgumentException if a cause code is not an unsigned 16-bit value
+     */
+    public AssociationAbortedException(ErrorKind kind, String reason, List<Integer> causeCodes,
+                                       boolean shutdown) {
         super(reason);
         this.kind = Objects.requireNonNull(kind, "kind");
         this.causeCodes = List.copyOf(causeCodes);
+        this.shutdown = shutdown;
         for (var code : this.causeCodes) {
             if (code < 0 || code > 0xFFFF) {
                 throw new IllegalArgumentException("cause code out of range: " + code);
@@ -102,5 +130,21 @@ public final class AssociationAbortedException extends SctpException {
      */
     public ErrorKind kind() {
         return kind;
+    }
+
+    /**
+     * Returns whether the association ended through the graceful SHUTDOWN procedure (RFC 9260,
+     * section 9.2), started by either side, so every message either side sent before it was
+     * delivered: a peer closing the association this way is no failure. It is {@code false} when
+     * the association was aborted by either side, closed locally with {@code close()}, suspended,
+     * or ended because its transport failed; the {@linkplain #kind() kind} is then
+     * {@link ErrorKind#NOT_CONNECTED} as for any closed socket.
+     *
+     * @return whether the association was shut down gracefully
+     * @see <a href="https://www.rfc-editor.org/rfc/rfc9260.html#section-9.2">RFC 9260, section
+     * 9.2: Shutdown of an Association</a>
+     */
+    public boolean isShutdown() {
+        return shutdown;
     }
 }

@@ -613,6 +613,50 @@ class SctpSocketTest {
     }
 
     @Test
+    void peerShutdownSurfacesAsAShutdownOnBlockedReceive() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var sockets = connectedPair();
+            try (var passive = sockets[0]; var active = sockets[1]) {
+                var outcome = new CompletableFuture<Throwable>();
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        passive.receive();
+                        outcome.complete(null);
+                    } catch (Throwable throwable) {
+                        outcome.complete(throwable);
+                    }
+                });
+                Thread.sleep(100); // let the receiver block
+                active.shutdown(Duration.ofSeconds(10));
+                var thrown = outcome.get(10, TimeUnit.SECONDS);
+                var ended = assertInstanceOf(AssociationAbortedException.class, thrown,
+                        "a blocked receive must observe the peer's shutdown");
+                assertTrue(ended.isShutdown(), "a SHUTDOWN is reported as one, not as an abort");
+                assertEquals(ErrorKind.NOT_CONNECTED, ended.kind());
+                var again = assertThrows(AssociationAbortedException.class, passive::receive);
+                assertTrue(again.isShutdown());
+                var initiator = assertThrows(AssociationAbortedException.class, active::receive);
+                assertTrue(initiator.isShutdown(), "the side that shut down sees the same");
+            }
+        });
+    }
+
+    @Test
+    void abortAndCloseAreNoShutdown() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var sockets = connectedPair();
+            try (var passive = sockets[0]; var active = sockets[1]) {
+                active.close();
+                var closed = assertThrows(AssociationAbortedException.class, active::receive);
+                assertTrue(!closed.isShutdown(), "a local abortive close is no shutdown");
+                var aborted = assertThrows(AssociationAbortedException.class,
+                        () -> passive.receive(RECEIVE_TIMEOUT));
+                assertTrue(!aborted.isShutdown(), "the peer's abort is no shutdown");
+            }
+        });
+    }
+
+    @Test
     void streamingSendProceedsWithMessagesQueuedBehindItOnTheSameStream() {
         assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
             var sockets = connectedPair();
