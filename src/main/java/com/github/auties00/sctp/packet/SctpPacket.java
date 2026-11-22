@@ -194,22 +194,40 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
     }
 
     /**
-     * Serializes SCTP packets: the common header, lazily written when the first chunk is added,
-     * plus every added chunk, padded to four-byte boundaries with zeroes; the checksum is computed
-     * and written last, in {@link #build()}.
+     * Serializes SCTP packets: the common header plus every added chunk, padded to four-byte
+     * boundaries with zeroes; the checksum is computed and written last, in {@link #build()}.
      *
-     * <p>The builder tracks the logical packet size separately from a growable backing array whose
-     * fresh regions are always zero, so the padding bytes between chunks are always zero-filled.
+     * <p>The builder only records the chunks and the logical packet size as they are added, and
+     * serializes them in {@link #build()} straight into a new array of exactly the packet's size,
+     * whose fresh contents are zero, so the padding bytes between chunks are zero-filled and
+     * building a packet allocates that array alone rather than a scratch of the maximum packet
+     * size plus a copy of it. The chunks are immutable, so serializing them later yields the
+     * same bytes.
      */
     public static final class Builder {
         private static final byte[] EMPTY = new byte[0];
+        private static final Chunk[] NO_CHUNKS = new Chunk[0];
+        private static final int[] NO_OFFSETS = new int[0];
 
         private final int verificationTag;
         private final int sourcePort;
         private final int destPort;
         private final int maxPacketSize;
         private boolean writeChecksum;
-        private byte[] data;
+
+        /**
+         * The chunks added since the last build, in order; the first {@link #chunkCount} are set.
+         */
+        private Chunk[] chunks;
+
+        /**
+         * The offset of each added chunk in the packet.
+         */
+        private int[] offsets;
+
+        /**
+         * The packet size so far, the common header and the padding included; zero while empty.
+         */
         private int size;
         private int chunkCount;
 
@@ -219,7 +237,8 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
             this.destPort = destPort;
             this.maxPacketSize = SctpMath.roundDownTo4(maxPacketSize);
             this.writeChecksum = true;
-            this.data = EMPTY;
+            this.chunks = NO_CHUNKS;
+            this.offsets = NO_OFFSETS;
             this.size = 0;
             this.chunkCount = 0;
         }
@@ -238,32 +257,27 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
         }
 
         /**
-         * Adds a chunk to the packet. On the first call, the common header is written first, with
-         * the checksum field left zero until {@link #build()}. The packet is then grown to the
-         * chunk's serialized size rounded up to a four-byte boundary, zero-filling the padding,
-         * and the chunk is serialized into it.
+         * Adds a chunk to the packet: the packet grows by the chunk's serialized size rounded up
+         * to a four-byte boundary (by the common header too, on the first call), and the chunk is
+         * serialized at that place by {@link #build()}.
          *
          * @param chunk the chunk to add
          * @return this builder
          */
         public Builder add(Chunk chunk) {
             if (size == 0) {
-                ensureCapacity(Math.max(maxPacketSize, COMMON_HEADER_SIZE));
                 size = COMMON_HEADER_SIZE;
-                Wire.writeU16(data, 0, sourcePort);
-                Wire.writeU16(data, 2, destPort);
-                Wire.writeU32(data, 4, verificationTag);
-                // Checksum is at offset 8, written when calling `build()`.
             }
             assert SctpMath.isDivisibleBy4(size);
-
-            var chunkOffset = size;
-            var chunkSize = chunk.serializedSize();
-            var newSize = SctpMath.roundUpTo4(size + chunkSize);
-            ensureCapacity(newSize);
-            size = newSize;
-            chunk.serializeTo(data, chunkOffset);
+            if (chunkCount == chunks.length) {
+                var capacity = Math.max(4, chunkCount * 2);
+                chunks = Arrays.copyOf(chunks, capacity);
+                offsets = Arrays.copyOf(offsets, capacity);
+            }
+            chunks[chunkCount] = chunk;
+            offsets[chunkCount] = size;
             chunkCount += 1;
+            size = SctpMath.roundUpTo4(size + chunk.serializedSize());
             assert SctpMath.isDivisibleBy4(size);
             assert size <= maxPacketSize;
             return this;
@@ -301,17 +315,28 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
          * this point, and then written byte-swapped into the big-endian field: the field stores
          * the CRC in little-endian byte order, replicating the upstream insertion quirk.
          *
-         * @return the serialized packet, empty if no chunk was added
+         * @return the serialized packet, an array of exactly its size owned by the caller, empty
+         *         if no chunk was added
          */
         public byte[] build() {
-            if (writeChecksum && size > 0) {
+            if (size == 0) {
+                return EMPTY;
+            }
+            var out = new byte[size];
+            Wire.writeU16(out, 0, sourcePort);
+            Wire.writeU16(out, 2, destPort);
+            Wire.writeU32(out, 4, verificationTag);
+            for (var index = 0; index < chunkCount; index++) {
+                chunks[index].serializeTo(out, offsets[index]);
+                chunks[index] = null;
+            }
+            if (writeChecksum) {
                 // The checksum field is still zero at offset 8, so digesting the whole packet
                 // as-is computes the CRC over the zero-checksum packet.
-                var checksum = Integer.reverseBytes(crc32c(data, 0, size));
-                Wire.writeU32(data, 8, checksum);
+                var checksum = Integer.reverseBytes(crc32c(out, 0, size));
+                Wire.writeU32(out, 8, checksum);
             }
-            var out = Arrays.copyOf(data, size);
-            if (size > 0 && PacketSentEvent.enabled()) {
+            if (PacketSentEvent.enabled()) {
                 var event = new PacketSentEvent();
                 event.size = size;
                 event.chunkCount = chunkCount;
@@ -319,16 +344,9 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
                     event.commit();
                 }
             }
-            data = EMPTY;
             size = 0;
             chunkCount = 0;
             return out;
-        }
-
-        private void ensureCapacity(int capacity) {
-            if (data.length < capacity) {
-                data = Arrays.copyOf(data, Math.max(capacity, data.length * 2));
-            }
         }
     }
 }

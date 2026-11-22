@@ -67,6 +67,20 @@
                 <configuration>
                     <release>${java.version}</release>
                 </configuration>
+                <executions>
+                    <execution>
+                        <id>default-testCompile</id>
+                        <configuration>
+                            <!-- The allocation tests read the thread allocation counter of jdk.management -->
+                            <compilerArgs>
+                                <arg>--add-modules</arg>
+                                <arg>jdk.management</arg>
+                                <arg>--add-reads</arg>
+                                <arg>com.github.auties00.sctp=java.management,jdk.management</arg>
+                            </compilerArgs>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -87,7 +101,7 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>${maven.surefire.plugin.version}</version>
                 <configuration>
-                    <argLine>-ea</argLine>
+                    <argLine>-ea --add-modules jdk.management --add-reads com.github.auties00.sctp=java.management,jdk.management</argLine>
                 </configuration>
             </plugin>
         </plugins>
