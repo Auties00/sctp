@@ -29,7 +29,8 @@ import com.github.auties00.sctp.packet.Tlv;
 public sealed interface ErrorCause extends Tlv
         permits UnrecognizedChunkErrorCause, NoUserDataErrorCause,
         CookieReceivedWhileShuttingDownErrorCause, UserInitiatedAbortErrorCause,
-        ProtocolViolationErrorCause, MissingMandatoryParameterErrorCause, UnknownErrorCause {
+        ProtocolViolationErrorCause, MissingMandatoryParameterErrorCause, OutOfResourceErrorCause,
+        UnknownErrorCause {
 
     /**
      * Discriminates a raw parameter into a fully parsed error cause. Error causes of an
@@ -49,6 +50,7 @@ public sealed interface ErrorCause extends Tlv
             case ProtocolViolationErrorCause.TYPE -> ProtocolViolationErrorCause.parse(raw);
             case MissingMandatoryParameterErrorCause.TYPE ->
                     MissingMandatoryParameterErrorCause.parse(raw);
+            case OutOfResourceErrorCause.TYPE -> OutOfResourceErrorCause.parse(raw);
             default -> UnknownErrorCause.parse(raw);
         };
     }
@@ -69,6 +71,7 @@ public sealed interface ErrorCause extends Tlv
             case UserInitiatedAbortErrorCause _ -> UserInitiatedAbortErrorCause.TYPE;
             case ProtocolViolationErrorCause _ -> ProtocolViolationErrorCause.TYPE;
             case MissingMandatoryParameterErrorCause _ -> MissingMandatoryParameterErrorCause.TYPE;
+            case OutOfResourceErrorCause _ -> OutOfResourceErrorCause.TYPE;
             case UnknownErrorCause unknown -> unknown.type();
         };
     }

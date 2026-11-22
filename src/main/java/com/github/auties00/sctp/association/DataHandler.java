@@ -26,6 +26,8 @@ import com.github.auties00.sctp.packet.SackValidator;
 import com.github.auties00.sctp.packet.DataFragment;
 import com.github.auties00.sctp.packet.chunk.ErrorChunk;
 import com.github.auties00.sctp.packet.cause.NoUserDataErrorCause;
+import com.github.auties00.sctp.packet.cause.OutOfResourceErrorCause;
+import com.github.auties00.sctp.packet.chunk.AbortChunk;
 import com.github.auties00.sctp.packet.chunk.SackChunk;
 import com.github.auties00.sctp.packet.SkippedStream;
 import com.github.auties00.sctp.transmit.RetransmissionQueue;
@@ -59,8 +61,11 @@ final class DataHandler {
     /**
      * Handles a received DATA or I-DATA chunk: reports a protocol
      * violation with an ERROR chunk when the chunk carries no user data, and otherwise records the
-     * TSN in the data tracker and hands the data over to the reassembly queue, unless the queue is
-     * full or above its watermark.
+     * TSN in the data tracker and hands the data over to the reassembly queue. Above the queue's
+     * watermark, only a chunk that advances the cumulative acknowledged TSN while incomplete
+     * messages wait is taken, and any other is dropped with an immediate SACK; a queue full of
+     * fragments, with no assembled message the reader could take to free it, aborts the
+     * association with an Out of Resource error cause and {@link ErrorKind#RESOURCE_EXHAUSTION}.
      *
      * @param now  the current time
      * @param tsn  the transmission sequence number of the chunk
@@ -88,14 +93,30 @@ final class DataHandler {
                     "Received unexpected commands on socket that is not connected"));
             return;
         }
-        if (tcb.reassemblyQueue().isFull()) {
-            // If the reassembly queue is full, there is nothing that can be done. The specification
-            // only allows dropping gap-ack-blocks, and that's not likely to help as the socket has
-            // been trying to fill gaps since the watermark was reached.
+        var queue = tcb.reassemblyQueue();
+        if (queue.isFull() && queue.messagesReadyCount() == 0) {
+            // The queue is full of fragments that no assembled message will free: nothing can be
+            // done, as the specification only allows dropping gap-ack-blocks, which is not likely
+            // to help since the socket has been trying to fill gaps since the watermark was
+            // reached. Dropping the chunk instead would leave the peer retransmitting it until
+            // the association fails for another reason, so it is aborted.
+            association.events.add(new SocketEvent.SendPacket(
+                    tcb.newPacket()
+                            .add(new AbortChunk(false, List.of(new OutOfResourceErrorCause())))
+                            .build()));
+            association.counters.packetSent();
+            association.internalClose(ErrorKind.RESOURCE_EXHAUSTION, "Reassembly queue is exhausted");
             return;
         }
-        if (tcb.reassemblyQueue().isAboveWatermark()) {
-            // TODO: Implement
+        if (queue.isAboveWatermark()
+                && (queue.isFull() || !queue.hasUnassembledData()
+                        || !tcb.dataTracker().willIncreaseCumAckTsn(tsn))) {
+            // Above the watermark only the chunk that fills the first gap is taken, so the
+            // messages waiting behind it can complete; when the queue holds only messages the
+            // reader has not taken yet, the window is closed and every chunk waits for the reader.
+            // A dropped chunk is reported by a SACK sent at once, as RFC 9260 section 6.2 requires
+            // of a receiver that drops data while its window is closed.
+            tcb.dataTracker().forceImmediateSack(now);
             return;
         }
         if (!tcb.dataTracker().isTsnValid(tsn)) {

@@ -97,6 +97,11 @@ public final class ReassemblyQueue {
     private final int maxSizeBytes;
     private final int watermarkBytes;
     private int queuedBytes;
+
+    /**
+     * The bytes of the messages assembled but not yet retrieved, a part of {@link #queuedBytes}.
+     */
+    private int readyBytes;
     private final ReassemblyStrategy streams;
 
     /**
@@ -145,6 +150,7 @@ public final class ReassemblyQueue {
         this.onReassembled = message -> {
             rxMessagesCount += 1;
             queuedBytes += message.payload().remaining();
+            readyBytes += message.payload().remaining();
             reassembledMessages.addLast(message);
         };
     }
@@ -170,6 +176,7 @@ public final class ReassemblyQueue {
             return null;
         }
         queuedBytes -= message.payload().remaining();
+        readyBytes -= message.payload().remaining();
         return message;
     }
 
@@ -220,6 +227,18 @@ public final class ReassemblyQueue {
      */
     public int queuedBytes() {
         return queuedBytes;
+    }
+
+    /**
+     * Returns whether the queue holds data that is not part of an assembled message yet: the
+     * fragments of incomplete messages, complete messages waiting for an earlier one of their
+     * ordered stream, and deferred operations. Only such data can turn into a deliverable
+     * message, as more chunks arrive.
+     *
+     * @return true if some queued bytes are not ready to be retrieved
+     */
+    public boolean hasUnassembledData() {
+        return queuedBytes - readyBytes > 0;
     }
 
     /**
