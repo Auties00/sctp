@@ -178,11 +178,11 @@ final class TraditionalReassembly implements ReassemblyStrategy {
             if (data.isBeginning() && data.isEnd()) {
                 // Fastpath for already assembled chunks.
                 onReassembled.accept(new Message(data.streamKey().id(), data.ppid(),
-                        ByteBuffer.wrap(data.payload()).asReadOnlyBuffer()));
+                        data.payloadBuffer()));
                 return 0;
             }
             var key = new TraditionalKey(new StreamSequenceNumber(0), tsn);
-            var queuedBytes = data.payload().length;
+            var queuedBytes = data.payloadLength();
             var idx = intervals.add(key, data);
 
             var interval = intervals.popIfComplete(idx);
@@ -190,10 +190,10 @@ final class TraditionalReassembly implements ReassemblyStrategy {
                 var streamId = this.streamId;
                 var ppid = interval.ppid;
                 var payload = interval.collectPayload();
-                var totalPayloadLen = payload.length;
+                var totalPayloadLen = payload.remaining();
 
                 onReassembled.accept(new Message(streamId, ppid,
-                        ByteBuffer.wrap(payload).asReadOnlyBuffer()));
+                        payload));
                 return queuedBytes - totalPayloadLen;
             } else {
                 return queuedBytes;
@@ -297,9 +297,9 @@ final class TraditionalReassembly implements ReassemblyStrategy {
                 var ppid = interval.ppid;
                 var payload = interval.collectPayload();
 
-                assembledBytes += payload.length;
+                assembledBytes += payload.remaining();
                 onReassembled.accept(new Message(streamId, ppid,
-                        ByteBuffer.wrap(payload).asReadOnlyBuffer()));
+                        payload));
                 nextSsn = nextSsn.plus(1);
             }
 
@@ -324,14 +324,14 @@ final class TraditionalReassembly implements ReassemblyStrategy {
             if (data.ssn().equals(nextSsn) && data.isBeginning() && data.isEnd()) {
                 // Fastpath for already assembled chunks.
                 onReassembled.accept(new Message(streamId, data.ppid(),
-                        ByteBuffer.wrap(data.payload()).asReadOnlyBuffer()));
+                        data.payloadBuffer()));
                 nextSsn = nextSsn.plus(1);
                 var assembled = tryToAssembleMessages(onReassembled);
                 return -assembled;
             }
 
             var key = new TraditionalKey(data.ssn(), tsn);
-            var queuedBytes = data.payload().length;
+            var queuedBytes = data.payloadLength();
             intervals.add(key, data);
             var assembled = tryToAssembleMessages(onReassembled);
             return queuedBytes - assembled;

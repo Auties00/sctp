@@ -98,11 +98,9 @@ import java.util.random.RandomGenerator;
  * {@link AssociationAbortedException}. Blocking calls honor {@linkplain Thread#interrupt()
  * interruption} by throwing {@link InterruptedException}.
  *
- * <p><strong>Receive payload lend contract.</strong> The payload of a {@link Message} returned by
- * {@link #receive()} is a read-only {@link ByteBuffer} <em>lent</em> by the socket: it is
- * guaranteed valid only until the next {@code receive} call returns, and reading it after that
- * point is undefined. Callers that keep message payloads must copy the bytes out first. On the
- * send path, payload buffers are handed over to the socket following the {@link Message} contract:
+ * <p><strong>Receive payload contract.</strong> The payload of a {@link Message} returned by
+ * {@link #receive()} is a read-only {@link ByteBuffer} over memory the socket never modifies or
+ * reuses: the caller may keep it, and hand it on, without copying it. On the send path, payload buffers are handed over to the socket following the {@link Message} contract:
  * the bytes between position and limit must not be modified once a send operation is invoked.
  *
  * <p><strong>Transport ownership.</strong> The socket owns its transport once a builder terminal
@@ -1356,9 +1354,8 @@ public final class SctpSocket implements AutoCloseable {
     /**
      * Receives the next message, blocking until one arrives.
      *
-     * <p>The returned message's payload is a read-only buffer lent by the socket: it is valid
-     * only until the next {@code receive} call returns; use-after is undefined. Copy the bytes
-     * out to keep them.
+     * <p>The returned message's payload is a read-only buffer the socket never modifies or
+     * reuses, so it may be kept without a copy.
      *
      * @return the next received message
      * @throws AssociationAbortedException if the association is dead or dies while waiting
@@ -1384,7 +1381,7 @@ public final class SctpSocket implements AutoCloseable {
     /**
      * Receives the next message, blocking until one arrives or the timeout elapses.
      *
-     * <p>The returned message's payload follows the same lend contract as {@link #receive()}.
+     * <p>The returned message's payload follows the same contract as {@link #receive()}.
      *
      * @param timeout how long to wait for a message
      * @return the next received message, or {@code null} if none arrived within {@code timeout}
@@ -2539,7 +2536,7 @@ public final class SctpSocket implements AutoCloseable {
                     return;
                 }
                 advanceEngineClockLocked();
-                engine.handleInput(packet);
+                engine.handleInput(packet, true);
                 dispatchLocked(callbacks);
             } finally {
                 lock.unlock();
@@ -2766,8 +2763,8 @@ public final class SctpSocket implements AutoCloseable {
 
     /**
      * Returns a received message honoring the public receive contract: the payload is a
-     * read-only view of the engine's buffer (the lend contract) and the message carries the
-     * handle of the stream it arrived on.
+     * read-only view of the engine's buffer, which nothing writes to afterwards, and the message
+     * carries the handle of the stream it arrived on.
      *
      * @param message the message produced by the engine
      * @return the message with a read-only payload and its stream handle

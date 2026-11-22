@@ -123,6 +123,22 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
      */
     public static SctpPacket fromBytes(byte[] data, SctpOptions options)
             throws PacketParseException {
+        return fromBytes(data, options, false);
+    }
+
+    /**
+     * Parses a packet as {@link #fromBytes(byte[], SctpOptions)} does, from bytes the caller may
+     * have handed over: the DATA and I-DATA chunks of an owned packet may then reference their
+     * user data in {@code data} instead of copying it.
+     *
+     * @param data    the packet bytes
+     * @param options the socket options controlling checksum verification
+     * @param owned   whether {@code data} is handed over: nothing writes to or reuses it afterwards
+     * @return the parsed packet
+     * @throws PacketParseException as {@link #fromBytes(byte[], SctpOptions)} does
+     */
+    public static SctpPacket fromBytes(byte[] data, SctpOptions options, boolean owned)
+            throws PacketParseException {
         if (!(data.length >= COMMON_HEADER_SIZE + CHUNK_TLV_SIZE
                 && data.length <= MAX_PACKET_SIZE)) {
             throw new PacketParseException(PacketParseException.Kind.INVALID_PACKET_SIZE);
@@ -162,7 +178,7 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
 
         while (offset < data.length) {
             try {
-                var result = RawChunk.fromBytes(data, offset);
+                var result = RawChunk.fromBytes(data, offset, owned);
                 chunks.add(Chunk.parse(result.chunk()));
                 offset = result.nextOffset();
             } catch (ChunkParseException exception) {

@@ -76,14 +76,14 @@ final class IntervalList<K extends ReassemblyKey<K>> {
 
             left.end = right.end;
             left.hasEnd = right.hasEnd;
-            left.payload.addLast(data.payload());
+            left.payload.addLast(data);
             left.payload.addAll(right.payload);
             return idx - 1;
         } else if (extendLeft) {
             var left = intervals.get(idx - 1);
             left.end = key;
             left.hasEnd = data.isEnd();
-            left.payload.addLast(data.payload());
+            left.payload.addLast(data);
             return idx - 1;
         } else if (extendRight) {
             var right = intervals.get(idx);
@@ -94,12 +94,12 @@ final class IntervalList<K extends ReassemblyKey<K>> {
             if (data.isBeginning()) {
                 right.ppid = data.ppid();
             }
-            right.payload.addFirst(data.payload());
+            right.payload.addFirst(data);
             return idx;
         } else {
             // No merge possible, insert new isolated interval.
             intervals.add(idx,
-                    new Interval<>(key, key, data.isBeginning(), data.isEnd(), data.ppid(), data.payload()));
+                    new Interval<>(key, key, data.isBeginning(), data.isEnd(), data.ppid(), data));
             return idx;
         }
     }
@@ -155,7 +155,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
             var interval = iterator.next();
             if (!predicate.test(interval)) {
                 for (var part : interval.payload) {
-                    bytesRemoved += part.length;
+                    bytesRemoved += part.payloadLength();
                 }
                 iterator.remove();
             }

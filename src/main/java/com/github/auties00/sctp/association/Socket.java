@@ -414,9 +414,20 @@ public final class Socket implements AutoCloseable {
     /**
      * To be called when an incoming SCTP packet is to be processed.
      *
-     * @param packet the received SCTP packet
+     * @param packet the received SCTP packet, which the caller may reuse once the call returns
      */
     public void handleInput(byte[] packet) {
+        handleInput(packet, false);
+    }
+
+    /**
+     * To be called when an incoming SCTP packet is to be processed.
+     *
+     * @param packet the received SCTP packet
+     * @param owned  whether the packet is handed over: the caller never writes to or reuses it
+     *               afterwards, so the received user data may reference it without a copy
+     */
+    public void handleInput(byte[] packet, boolean owned) {
         association.counters.packetReceived();
         var now = association.now();
         if (packetLogging) {
@@ -425,7 +436,7 @@ public final class Socket implements AutoCloseable {
 
         SctpPacket parsed;
         try {
-            parsed = SctpPacket.fromBytes(packet, association.options);
+            parsed = SctpPacket.fromBytes(packet, association.options, owned);
         } catch (PacketParseException exception) {
             association.events.add(new SocketEvent.Error(
                     ErrorKind.PARSE_FAILED,

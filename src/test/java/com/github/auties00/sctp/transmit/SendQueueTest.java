@@ -47,6 +47,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SendQueueTest {
@@ -160,6 +163,45 @@ class SendQueueTest {
     }
 
     @Test
+    void fragmentsReferenceTheMessageArray() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        var bytes = new byte[2500];
+        for (var i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) i;
+        }
+        // a slice of a larger array, so the fragments' offsets include the buffer's own
+        var buffer = ByteBuffer.wrap(bytes, 100, 2300).slice();
+        q.add(START_TIME, new Message(new StreamId(1), new PayloadProtocolId(53), buffer),
+                SendOptions.defaults());
+        var offset = 0;
+        while (offset < 2300) {
+            var chunk = q.produce(START_TIME, 1000);
+            assertNotNull(chunk);
+            var data = chunk.data();
+            assertSame(bytes, data.payload(), "a fragment is a range of the message's array, not a copy");
+            assertEquals(100 + offset, data.payloadOffset());
+            assertArrayEquals(java.util.Arrays.copyOfRange(bytes, 100 + offset, 100 + offset + data.payloadLength()),
+                    data.payloadBytes());
+            offset += data.payloadLength();
+        }
+        assertEquals(2300, offset);
+        assertEquals(0, q.totalBufferedAmount());
+    }
+
+    @Test
+    void readOnlyPayloadIsCopiedOnce() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        var bytes = new byte[1500];
+        q.add(START_TIME, new Message(new StreamId(1), new PayloadProtocolId(53),
+                ByteBuffer.wrap(bytes).asReadOnlyBuffer()), SendOptions.defaults());
+        var chunk = q.produce(START_TIME, 1000);
+        assertNotNull(chunk);
+        assertNotSame(bytes, chunk.data().payload());
+        assertEquals(0, chunk.data().payloadOffset());
+        assertEquals(chunk.data().payloadLength(), chunk.data().payload().length);
+    }
+
+    @Test
     void lifetimeDiscardedMessagesDecreaseBufferedAmount() {
         var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
 
@@ -176,7 +218,7 @@ class SendQueueTest {
         var chunkThree = q.produce(now, 20);
         assertNotNull(chunkThree);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunkThree.data().streamKey());
-        assertEquals(20, chunkThree.data().payload().length);
+        assertEquals(20, chunkThree.data().payloadLength());
         assertEquals(80, q.bufferedAmount(new StreamId(1)));
 
         assertNull(q.produce(now.plus(Duration.ofMillis(1001)), MTU));
@@ -309,7 +351,7 @@ class SendQueueTest {
         var chunkOne = q.produce(START_TIME, 50);
         assertNotNull(chunkOne);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunkOne.data().streamKey());
-        assertEquals(50, chunkOne.data().payload().length);
+        assertEquals(50, chunkOne.data().payloadLength());
 
         assertEquals(2 * 120 - 50, q.totalBufferedAmount());
 
@@ -336,7 +378,7 @@ class SendQueueTest {
         var chunkOne = q.produce(START_TIME, 50);
         assertNotNull(chunkOne);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunkOne.data().streamKey());
-        assertEquals(50, chunkOne.data().payload().length);
+        assertEquals(50, chunkOne.data().payloadLength());
 
         assertEquals(0, q.totalBufferedAmount());
     }
@@ -352,7 +394,7 @@ class SendQueueTest {
         var chunkOne = q.produce(START_TIME, 50);
         assertNotNull(chunkOne);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunkOne.data().streamKey());
-        assertEquals(50, chunkOne.data().payload().length);
+        assertEquals(50, chunkOne.data().payloadLength());
         assertEquals(150, q.totalBufferedAmount());
 
         // This will stop the second message from being sent.
@@ -367,7 +409,7 @@ class SendQueueTest {
         var chunkTwo = q.produce(START_TIME, 50);
         assertNotNull(chunkTwo);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunkTwo.data().streamKey());
-        assertEquals(50, chunkTwo.data().payload().length);
+        assertEquals(50, chunkTwo.data().payloadLength());
         assertEquals(100, q.totalBufferedAmount());
 
         // But shouldn't produce any more messages as the stream is paused.
@@ -525,22 +567,22 @@ class SendQueueTest {
         var chunk1 = q.produce(START_TIME, 100);
         assertNotNull(chunk1);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk1.data().streamKey());
-        assertEquals(100, chunk1.data().payload().length);
+        assertEquals(100, chunk1.data().payloadLength());
 
         var chunk2 = q.produce(START_TIME, 100);
         assertNotNull(chunk2);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk2.data().streamKey());
-        assertEquals(1, chunk2.data().payload().length);
+        assertEquals(1, chunk2.data().payloadLength());
 
         var chunk3 = q.produce(START_TIME, 100);
         assertNotNull(chunk3);
         assertEquals(StreamKey.ordered(new StreamId(2)), chunk3.data().streamKey());
-        assertEquals(100, chunk3.data().payload().length);
+        assertEquals(100, chunk3.data().payloadLength());
 
         var chunk4 = q.produce(START_TIME, 100);
         assertNotNull(chunk4);
         assertEquals(StreamKey.ordered(new StreamId(2)), chunk4.data().streamKey());
-        assertEquals(1, chunk4.data().payload().length);
+        assertEquals(1, chunk4.data().payloadLength());
 
         assertNull(q.produce(START_TIME, MTU));
     }
@@ -560,42 +602,42 @@ class SendQueueTest {
         var chunk1 = q.produce(START_TIME, 100);
         assertNotNull(chunk1);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk1.data().streamKey());
-        assertEquals(1, chunk1.data().payload().length);
+        assertEquals(1, chunk1.data().payloadLength());
 
         var chunk2 = q.produce(START_TIME, 100);
         assertNotNull(chunk2);
         assertEquals(StreamKey.ordered(new StreamId(2)), chunk2.data().streamKey());
-        assertEquals(3, chunk2.data().payload().length);
+        assertEquals(3, chunk2.data().payloadLength());
 
         var chunk3 = q.produce(START_TIME, 100);
         assertNotNull(chunk3);
         assertEquals(StreamKey.ordered(new StreamId(3)), chunk3.data().streamKey());
-        assertEquals(5, chunk3.data().payload().length);
+        assertEquals(5, chunk3.data().payloadLength());
 
         var chunk4 = q.produce(START_TIME, 100);
         assertNotNull(chunk4);
         assertEquals(StreamKey.ordered(new StreamId(4)), chunk4.data().streamKey());
-        assertEquals(7, chunk4.data().payload().length);
+        assertEquals(7, chunk4.data().payloadLength());
 
         var chunk5 = q.produce(START_TIME, 100);
         assertNotNull(chunk5);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk5.data().streamKey());
-        assertEquals(2, chunk5.data().payload().length);
+        assertEquals(2, chunk5.data().payloadLength());
 
         var chunk6 = q.produce(START_TIME, 100);
         assertNotNull(chunk6);
         assertEquals(StreamKey.ordered(new StreamId(2)), chunk6.data().streamKey());
-        assertEquals(4, chunk6.data().payload().length);
+        assertEquals(4, chunk6.data().payloadLength());
 
         var chunk7 = q.produce(START_TIME, 100);
         assertNotNull(chunk7);
         assertEquals(StreamKey.ordered(new StreamId(3)), chunk7.data().streamKey());
-        assertEquals(6, chunk7.data().payload().length);
+        assertEquals(6, chunk7.data().payloadLength());
 
         var chunk8 = q.produce(START_TIME, 100);
         assertNotNull(chunk8);
         assertEquals(StreamKey.ordered(new StreamId(4)), chunk8.data().streamKey());
-        assertEquals(8, chunk8.data().payload().length);
+        assertEquals(8, chunk8.data().payloadLength());
 
         assertNull(q.produce(START_TIME, MTU));
     }
@@ -621,7 +663,7 @@ class SendQueueTest {
         var chunk1 = q.produce(START_TIME, 100);
         assertNotNull(chunk1);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk1.data().streamKey());
-        assertEquals(1, chunk1.data().payload().length);
+        assertEquals(1, chunk1.data().payloadLength());
 
         var streamId = expectBufferedAmountLow(nextEvent(events));
         assertEquals(new StreamId(1), streamId);
@@ -639,7 +681,7 @@ class SendQueueTest {
         var chunk1 = q.produce(START_TIME, 100);
         assertNotNull(chunk1);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk1.data().streamKey());
-        assertEquals(1, chunk1.data().payload().length);
+        assertEquals(1, chunk1.data().payloadLength());
         var streamId = expectBufferedAmountLow(nextEvent(events));
         assertEquals(new StreamId(1), streamId);
 
@@ -648,7 +690,7 @@ class SendQueueTest {
         chunk1 = q.produce(START_TIME, 100);
         assertNotNull(chunk1);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk1.data().streamKey());
-        assertEquals(1, chunk1.data().payload().length);
+        assertEquals(1, chunk1.data().payloadLength());
         streamId = expectBufferedAmountLow(nextEvent(events));
         assertEquals(new StreamId(1), streamId);
 
@@ -667,7 +709,7 @@ class SendQueueTest {
         var chunk = q.produce(START_TIME, 100);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(10, chunk.data().payload().length);
+        assertEquals(10, chunk.data().payloadLength());
         expectNoEvent(nextEvent(events));
 
         add(q, new StreamId(1), PPID, new byte[20]);
@@ -675,7 +717,7 @@ class SendQueueTest {
         chunk = q.produce(START_TIME, 100);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(20, chunk.data().payload().length);
+        assertEquals(20, chunk.data().payloadLength());
         expectNoEvent(nextEvent(events));
 
         add(q, new StreamId(1), PPID, new byte[21]);
@@ -683,7 +725,7 @@ class SendQueueTest {
         chunk = q.produce(START_TIME, 100);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(21, chunk.data().payload().length);
+        assertEquals(21, chunk.data().payloadLength());
         assertEquals(new StreamId(1), expectBufferedAmountLow(nextEvent(events)));
     }
 
@@ -699,21 +741,21 @@ class SendQueueTest {
         var chunk = q.produce(START_TIME, 100);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(100, chunk.data().payload().length);
+        assertEquals(100, chunk.data().payloadLength());
         assertEquals(900, q.bufferedAmount(new StreamId(1)));
         expectNoEvent(nextEvent(events));
 
         chunk = q.produce(START_TIME, 100);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(100, chunk.data().payload().length);
+        assertEquals(100, chunk.data().payloadLength());
         assertEquals(800, q.bufferedAmount(new StreamId(1)));
         expectNoEvent(nextEvent(events));
 
         chunk = q.produce(START_TIME, 100);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(100, chunk.data().payload().length);
+        assertEquals(100, chunk.data().payloadLength());
         assertEquals(700, q.bufferedAmount(new StreamId(1)));
         assertEquals(new StreamId(1), expectBufferedAmountLow(nextEvent(events)));
 
@@ -721,7 +763,7 @@ class SendQueueTest {
         chunk = q.produce(START_TIME, 100);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(100, chunk.data().payload().length);
+        assertEquals(100, chunk.data().payloadLength());
         assertEquals(600, q.bufferedAmount(new StreamId(1)));
         expectNoEvent(nextEvent(events));
     }
@@ -738,7 +780,7 @@ class SendQueueTest {
         var chunk = q.produce(START_TIME, 400);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(400, chunk.data().payload().length);
+        assertEquals(400, chunk.data().payloadLength());
         assertEquals(600, q.bufferedAmount(new StreamId(1)));
         assertEquals(new StreamId(1), expectBufferedAmountLow(nextEvent(events)));
 
@@ -748,7 +790,7 @@ class SendQueueTest {
         chunk = q.produce(START_TIME, 200);
         assertNotNull(chunk);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk.data().streamKey());
-        assertEquals(200, chunk.data().payload().length);
+        assertEquals(200, chunk.data().payloadLength());
         assertEquals(600, q.bufferedAmount(new StreamId(1)));
         assertEquals(new StreamId(1), expectBufferedAmountLow(nextEvent(events)));
     }
@@ -823,7 +865,7 @@ class SendQueueTest {
         var chunk1 = q.produce(START_TIME, 100);
         assertNotNull(chunk1);
         assertEquals(StreamKey.ordered(new StreamId(5)), chunk1.data().streamKey());
-        assertEquals(1, chunk1.data().payload().length);
+        assertEquals(1, chunk1.data().payloadLength());
 
         // Next, it should pick a different stream.
         add(q, new StreamId(1), new PayloadProtocolId(53), new byte[200]);
@@ -831,7 +873,7 @@ class SendQueueTest {
         var chunk2 = q.produce(START_TIME, 100);
         assertNotNull(chunk2);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk2.data().streamKey());
-        assertEquals(100, chunk2.data().payload().length);
+        assertEquals(100, chunk2.data().payloadLength());
 
         // It should still stay on the Stream1 now, even if might be tempted to switch to this
         // stream, as it's the stream following 5.
@@ -840,13 +882,13 @@ class SendQueueTest {
         var chunk3 = q.produce(START_TIME, 100);
         assertNotNull(chunk3);
         assertEquals(StreamKey.ordered(new StreamId(1)), chunk3.data().streamKey());
-        assertEquals(100, chunk3.data().payload().length);
+        assertEquals(100, chunk3.data().payloadLength());
 
         // After stream id 1 is complete, it's time to do stream 6.
         var chunk4 = q.produce(START_TIME, 100);
         assertNotNull(chunk4);
         assertEquals(StreamKey.ordered(new StreamId(6)), chunk4.data().streamKey());
-        assertEquals(1, chunk4.data().payload().length);
+        assertEquals(1, chunk4.data().payloadLength());
 
         assertNull(q.produce(START_TIME, MTU));
     }

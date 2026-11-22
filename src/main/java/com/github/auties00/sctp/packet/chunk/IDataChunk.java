@@ -99,13 +99,19 @@ public record IDataChunk(TransmissionSequenceNumber tsn, DataFragment data) impl
         var fsn = isBeginning ? 0 : ppidOrFsn;
         var streamId = new StreamId(raw.readU16(4));
         var isUnordered = (raw.flags() & (1 << FLAGS_BIT_UNORDERED)) != 0;
+        var payloadFrom = 16;
+        var retained = raw.canRetain(payloadFrom, raw.valueLength());
+        var payload = retained ? raw.source() : raw.copyValueRange(payloadFrom, raw.valueLength());
+        var payloadOffset = retained ? raw.valueOffset() + payloadFrom : 0;
         var data = new DataFragment(
                 new StreamKey(isUnordered, streamId),
                 new StreamSequenceNumber(0),
                 new MessageId(raw.readU32(8)),
                 new FragmentSequenceNumber(fsn),
                 new PayloadProtocolId(Integer.toUnsignedLong(ppid)),
-                raw.copyValueRange(16, raw.valueLength()),
+                payload,
+                payloadOffset,
+                raw.valueLength() - payloadFrom,
                 isBeginning,
                 (raw.flags() & (1 << FLAGS_BIT_END)) != 0);
 
@@ -131,12 +137,12 @@ public record IDataChunk(TransmissionSequenceNumber tsn, DataFragment data) impl
         Wire.writeU16(output, valueOffset + 6, 0);
         Wire.writeU32(output, valueOffset + 8, data.mid().value());
         Wire.writeU32(output, valueOffset + 12, ppidOrFsn);
-        System.arraycopy(data.payload(), 0, output, valueOffset + 16, data.payload().length);
+        data.copyPayloadTo(output, valueOffset + 16);
     }
 
     @Override
     public int valueSize() {
-        return 16 + data.payload().length;
+        return 16 + data.payloadLength();
     }
 
     /**
@@ -159,7 +165,7 @@ public record IDataChunk(TransmissionSequenceNumber tsn, DataFragment data) impl
                 + ", mid=" + data.streamKey().id().value()
                 + ", ssn=" + data.mid()
                 + ", ppid=" + data.ppid().value()
-                + ", length=" + data.payload().length;
+                + ", length=" + data.payloadLength();
     }
 
     private String fragmentDescription() {

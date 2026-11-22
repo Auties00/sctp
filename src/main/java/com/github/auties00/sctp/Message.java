@@ -34,9 +34,9 @@ import java.util.Objects;
  *       untouched). Callers typically wrap an array they no longer touch with
  *       {@link ByteBuffer#wrap(byte[])}; both heap and direct buffers are accepted.</li>
  *   <li><strong>Receiving:</strong> the payload is a {@linkplain ByteBuffer#isReadOnly()
- *       read-only} buffer lent by the socket. It is valid until the next message is retrieved
- *       from the socket; reading it after that point is undefined behavior. Callers that need
- *       to keep the bytes must copy them out before retrieving the next message.</li>
+ *       read-only} buffer over memory the socket never modifies or reuses, often the received
+ *       datagram itself or the array a fragmented message was reassembled into. Callers may keep
+ *       it, and hand it on, without copying the bytes.</li>
  * </ul>
  *
  * <p>Received messages additionally carry the {@linkplain #stream() stream handle} they arrived

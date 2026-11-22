@@ -17,6 +17,7 @@ package com.github.auties00.sctp.receive;
 
 import com.github.auties00.sctp.PayloadProtocolId;
 import com.github.auties00.sctp.StreamId;
+import com.github.auties00.sctp.packet.DataFragment;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.support.DataSequencer;
 import org.junit.jupiter.api.Test;
@@ -46,6 +47,10 @@ class IntervalListTest {
 
     private static byte[] bytes(String payload) {
         return payload.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static byte[][] payloads(Interval<TestKey> interval) {
+        return interval.payload.stream().map(DataFragment::payloadBytes).toArray(byte[][]::new);
     }
 
     @Test
@@ -110,7 +115,7 @@ class IntervalListTest {
         assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals.get(0).end);
         // Verify payload order
         assertArrayEquals(new byte[][]{bytes("p0"), bytes("p1")},
-                list.intervals.get(0).payload.toArray());
+                payloads(list.intervals.get(0)));
         // Verify PPID inherited from Begin chunk
         assertEquals(new PayloadProtocolId(53), list.intervals.get(0).ppid);
     }
@@ -131,13 +136,13 @@ class IntervalListTest {
         assertEquals(2, list.intervals.size());
         assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals.get(0).start);
         assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals.get(0).end);
-        assertArrayEquals(new byte[][]{bytes("p1")}, list.intervals.get(0).payload.toArray());
+        assertArrayEquals(new byte[][]{bytes("p1")}, payloads(list.intervals.get(0)));
         assertFalse(list.intervals.get(0).hasBeginning);
         assertTrue(list.intervals.get(0).hasEnd);
 
         assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals.get(1).start);
         assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals.get(1).end);
-        assertArrayEquals(new byte[][]{bytes("p2")}, list.intervals.get(1).payload.toArray());
+        assertArrayEquals(new byte[][]{bytes("p2")}, payloads(list.intervals.get(1)));
         assertTrue(list.intervals.get(1).hasBeginning);
         assertFalse(list.intervals.get(1).hasEnd);
     }
@@ -164,7 +169,7 @@ class IntervalListTest {
         assertTrue(interval.hasBeginning);
         assertTrue(interval.hasEnd);
         assertArrayEquals(new byte[][]{bytes("p0"), bytes("p1"), bytes("p2")},
-                interval.payload.toArray());
+                payloads(interval));
     }
 
     @Test
@@ -186,7 +191,7 @@ class IntervalListTest {
         assertTrue(interval.hasEnd);
         assertTrue(interval.hasBeginning);
         assertEquals(2, interval.payload.size());
-        assertArrayEquals(new byte[][]{bytes("p0"), bytes("p1")}, interval.payload.toArray());
+        assertArrayEquals(new byte[][]{bytes("p0"), bytes("p1")}, payloads(interval));
     }
 
     @Test

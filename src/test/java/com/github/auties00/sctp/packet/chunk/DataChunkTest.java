@@ -26,6 +26,8 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.github.auties00.sctp.packet.ChunkParseException;
 import com.github.auties00.sctp.packet.DataFragment;
@@ -81,5 +83,51 @@ class DataChunkTest {
         assertEquals(
                 "DATA, type=ordered::middle, tsn=123, sid=456, ssn=789, ppid=9090, length=5",
                 deserialized.toString());
+    }
+
+    /**
+     * Serializes a DATA chunk of {@code length} bytes of user data at {@code offset} of a packet
+     * of {@code packetLength} bytes.
+     */
+    private static byte[] packetWithChunk(int packetLength, int offset, int length) {
+        var payload = new byte[length];
+        for (var i = 0; i < length; i++) {
+            payload[i] = (byte) i;
+        }
+        var chunk = new DataChunk(new TransmissionSequenceNumber(7), new DataFragment(
+                StreamKey.ordered(new StreamId(1)), new StreamSequenceNumber(0), new MessageId(0),
+                new FragmentSequenceNumber(0), new PayloadProtocolId(53), payload, true, true));
+        var packet = new byte[packetLength];
+        chunk.serializeTo(packet, offset);
+        return packet;
+    }
+
+    @Test
+    void ownedPacketIsReferenced() throws ChunkParseException {
+        var packet = packetWithChunk(12 + 16 + 1000, 12, 1000);
+        var data = DataChunk.parse(RawChunk.fromBytes(packet, 12, true).chunk()).data();
+        assertSame(packet, data.payload(), "the user data of an owned packet is not copied");
+        assertEquals(12 + 16, data.payloadOffset());
+        assertEquals(1000, data.payloadLength());
+        for (var i = 0; i < 1000; i++) {
+            assertEquals((byte) i, data.payloadBytes()[i]);
+        }
+    }
+
+    @Test
+    void lentPacketIsCopied() throws ChunkParseException {
+        var packet = packetWithChunk(12 + 16 + 1000, 12, 1000);
+        var data = DataChunk.parse(RawChunk.fromBytes(packet, 12).chunk()).data();
+        assertNotSame(packet, data.payload(), "a packet the caller may reuse is copied");
+        assertEquals(0, data.payloadOffset());
+        assertEquals(1000, data.payload().length);
+    }
+
+    @Test
+    void smallChunkOfLargeOwnedPacketIsCopied() throws ChunkParseException {
+        var packet = packetWithChunk(1200, 12, 10);
+        var data = DataChunk.parse(RawChunk.fromBytes(packet, 12, true).chunk()).data();
+        assertNotSame(packet, data.payload(), "a small chunk does not pin its whole datagram");
+        assertEquals(10, data.payload().length);
     }
 }

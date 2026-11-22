@@ -205,8 +205,8 @@ final class OutstandingData {
         var action = item.nack(retransmitNow);
 
         if (wasOutstanding && !item.isOutstanding()) {
-            unackedPayloadBytes -= item.data.payload().length;
-            unackedPacketBytes -= SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payload().length);
+            unackedPayloadBytes -= item.data.payloadLength();
+            unackedPacketBytes -= SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payloadLength());
             unackedItems -= 1;
         }
 
@@ -232,11 +232,11 @@ final class OutstandingData {
         var index = (int) (tsn.distanceTo(lastCumulativeTsnAck) - 1);
         var item = outstandingData.get(index);
         if (!item.isAcked()) {
-            var serializedSize = SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payload().length);
+            var serializedSize = SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payloadLength());
             ackInfo.packetBytesAcked += serializedSize;
-            ackInfo.payloadBytesAcked += item.data.payload().length;
+            ackInfo.payloadBytesAcked += item.data.payloadLength();
             if (item.isOutstanding()) {
-                unackedPayloadBytes -= item.data.payload().length;
+                unackedPayloadBytes -= item.data.payloadLength();
                 unackedPacketBytes -= serializedSize;
                 unackedItems -= 1;
             }
@@ -283,12 +283,12 @@ final class OutstandingData {
             assert !item.isAbandoned();
             assert !item.isAcked();
 
-            var size = SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payload().length);
+            var size = SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payloadLength());
             if (size <= maxSize) {
                 item.markAsRetransmitted(now);
                 result.add(new SentChunk(tsn, item.data));
                 maxSize -= size;
-                unackedPayloadBytes += item.data.payload().length;
+                unackedPayloadBytes += item.data.payloadLength();
                 unackedPacketBytes += size;
                 unackedItems += 1;
             }
@@ -481,9 +481,9 @@ final class OutstandingData {
         // isn't a fragment of an already discarded message.
         assert unsentMessagesToDiscard.isEmpty();
 
-        unackedPayloadBytes += data.payload().length;
+        unackedPayloadBytes += data.payloadLength();
         // All chunks are always padded to be even divisible by 4.
-        var chunkSize = SctpMath.roundUpTo4(dataChunkHeaderSize + data.payload().length);
+        var chunkSize = SctpMath.roundUpTo4(dataChunkHeaderSize + data.payloadLength());
         unackedPacketBytes += chunkSize;
         unackedItems += 1;
         var tsn = nextTsn();
@@ -529,9 +529,9 @@ final class OutstandingData {
                     }
                     other.abandon();
                     if (wasOutstanding) {
-                        unackedPayloadBytes -= other.data.payload().length;
+                        unackedPayloadBytes -= other.data.payloadLength();
                         unackedPacketBytes -=
-                                SctpMath.roundUpTo4(dataChunkHeaderSize + other.data.payload().length);
+                                SctpMath.roundUpTo4(dataChunkHeaderSize + other.data.payloadLength());
                         unackedItems -= 1;
                     }
                 }

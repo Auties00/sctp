@@ -67,7 +67,7 @@ final class DataHandler {
      * @param data the payload of the chunk
      */
     void handleData(SocketTime now, TransmissionSequenceNumber tsn, DataFragment data) {
-        if (data.payload().length == 0) {
+        if (data.payloadLength() == 0) {
             association.events.add(new SocketEvent.Error(
                     ErrorKind.PROTOCOL_VIOLATION,
                     "Received DATA chunk with no user data"));

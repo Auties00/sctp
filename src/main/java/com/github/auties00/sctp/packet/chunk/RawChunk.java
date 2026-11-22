@@ -37,18 +37,35 @@ import com.github.auties00.sctp.packet.Tlv;
  *
  * <p>This record is a <em>view</em> over the packet buffer: it references {@code source} between
  * {@code valueOffset} and {@code valueOffset + valueLength} (the chunk value, without TLV header
- * or padding) without copying it. The view is only valid while the packet is being parsed
- * (callers of {@code handleInput} may reuse their buffer afterwards), so leaf parsers must copy
- * (via {@link #copyValueRange(int, int)}) any bytes they retain past {@code parse} and must never
- * store {@code source} itself.
+ * or padding) without copying it. Unless the packet was handed over ({@code owned}), the view is
+ * only valid while the packet is being parsed (callers of {@code handleInput} may reuse their
+ * buffer afterwards), so leaf parsers must copy (via {@link #copyValueRange(int, int)}) any bytes
+ * they retain past {@code parse}; only a range {@link #canRetain(int, int)} accepts may be
+ * referenced in {@code source} instead.
  *
  * @param type        the chunk type, an unsigned 8-bit value in the range {@code [0, 255]}
  * @param flags       the chunk flags, an unsigned 8-bit value in the range {@code [0, 255]}
  * @param source      the buffer the chunk was read from, holding the chunk value
  * @param valueOffset the position in {@code source} of the first byte of the chunk value
  * @param valueLength the length of the chunk value, in bytes, without TLV header or padding
+ * @param owned       whether {@code source} was handed over to the parser, which may then keep
+ *                    references into it: nothing writes to or reuses the array afterwards
  */
-public record RawChunk(int type, int flags, byte[] source, int valueOffset, int valueLength) {
+public record RawChunk(int type, int flags, byte[] source, int valueOffset, int valueLength,
+                       boolean owned) {
+    /**
+     * Creates a view over a packet the parser does not own.
+     *
+     * @param type        the chunk type
+     * @param flags       the chunk flags
+     * @param source      the buffer the chunk was read from
+     * @param valueOffset the position in {@code source} of the first byte of the chunk value
+     * @param valueLength the length of the chunk value
+     */
+    public RawChunk(int type, int flags, byte[] source, int valueOffset, int valueLength) {
+        this(type, flags, source, valueOffset, valueLength, false);
+    }
+
     /**
      * The result of reading a raw chunk, paired with the position of the first byte after the
      * chunk (and its padding).
@@ -72,6 +89,21 @@ public record RawChunk(int type, int flags, byte[] source, int valueOffset, int 
      *                             smaller than the TLV header or larger than the available data
      */
     public static ParseResult fromBytes(byte[] bytes, int offset) throws ChunkParseException {
+        return fromBytes(bytes, offset, false);
+    }
+
+    /**
+     * Reads a chunk as {@link #fromBytes(byte[], int)} does, from a packet the caller may have
+     * handed over.
+     *
+     * @param bytes  the buffer to read from
+     * @param offset the position of the first byte of the chunk header
+     * @param owned  whether {@code bytes} is handed over, see {@link #owned()}
+     * @return the raw chunk and the offset of the first unconsumed byte
+     * @throws ChunkParseException as {@link #fromBytes(byte[], int)} does
+     */
+    public static ParseResult fromBytes(byte[] bytes, int offset, boolean owned)
+            throws ChunkParseException {
         if (bytes.length - offset < Tlv.TLV_HEADER_SIZE) {
             throw new ChunkParseException(ChunkParseException.Kind.INVALID_LENGTH);
         }
@@ -89,7 +121,8 @@ public record RawChunk(int type, int flags, byte[] source, int valueOffset, int 
                 bytes[offset + 1] & 0xFF,
                 bytes,
                 offset + Tlv.TLV_HEADER_SIZE,
-                length - Tlv.TLV_HEADER_SIZE);
+                length - Tlv.TLV_HEADER_SIZE,
+                owned);
         return new ParseResult(chunk, endOffset);
     }
 
@@ -136,5 +169,19 @@ public record RawChunk(int type, int flags, byte[] source, int valueOffset, int 
      */
     public byte[] copyValueRange(int from, int to) {
         return Arrays.copyOfRange(source, valueOffset + from, valueOffset + to);
+    }
+
+    /**
+     * Returns whether a leaf parser may keep a reference to a range of the chunk value in
+     * {@link #source()} instead of copying it: the packet is owned, and the range is at least half
+     * of it, so a retained range never pins a packet much larger than itself (a small chunk
+     * bundled with others is copied).
+     *
+     * @param from the position of the first byte, relative to the start of the chunk value
+     * @param to   the exclusive end, relative to the start of the chunk value
+     * @return whether the range may be referenced
+     */
+    public boolean canRetain(int from, int to) {
+        return owned && 2L * (to - from) >= source.length;
     }
 }

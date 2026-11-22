@@ -62,7 +62,7 @@ try (var socket = SctpSocket.builder(transport).connect(Duration.ofSeconds(5))) 
     stream.send(PayloadProtocolId.of(53), ByteBuffer.wrap(payload)); // blocks on backpressure
 
     var reply = socket.receive();       // blocks until a message arrives
-    handle(reply.payload());            // read-only buffer, lent until the next receive()
+    handle(reply.payload());            // read-only buffer, never reused: keep it without a copy
 
     socket.shutdown(Duration.ofSeconds(5)); // graceful; close() alone is abortive
 }

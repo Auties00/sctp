@@ -253,9 +253,13 @@ class SctpSocketHooksTest {
             assertEquals(10_000, stream.bufferedAmountLowThreshold());
             for (var burst = 1; burst <= 3; burst++) {
                 pipe[0].holding = true;
+                // one batch, enqueued under the socket's lock, so the writer cannot drain the queue
+                // below the threshold between two sends and cross it within the burst
+                var burstMessages = new java.util.ArrayList<com.github.auties00.sctp.Message>();
                 for (var index = 0; index < 20; index++) {
-                    stream.send(BINARY, ByteBuffer.wrap(new byte[4_000]));
+                    burstMessages.add(stream.message(BINARY, ByteBuffer.wrap(new byte[4_000])));
                 }
+                sockets[0].send(burstMessages);
                 assertTrue(stream.bufferedAmount() > 10_000, "buffered " + stream.bufferedAmount());
                 assertEquals(burst - 1, crossings.size());
                 pipe[0].holding = false;

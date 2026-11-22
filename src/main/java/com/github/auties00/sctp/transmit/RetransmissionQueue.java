@@ -595,7 +595,7 @@ public final class RetransmissionQueue {
                 break;
             }
             var chunkSize =
-                    SctpMath.roundUpTo4(dataChunkHeaderSize + chunk.data().payload().length);
+                    SctpMath.roundUpTo4(dataChunkHeaderSize + chunk.data().payloadLength());
             maxBytes -= chunkSize;
 
             var maxRetransmissions = chunkMaxRetransmissions(chunk);
@@ -652,7 +652,7 @@ public final class RetransmissionQueue {
     private int packetBytes(List<SentChunk> chunks) {
         var sum = 0;
         for (var chunk : chunks) {
-            sum += SctpMath.roundUpTo4(dataChunkHeaderSize + chunk.data().payload().length);
+            sum += SctpMath.roundUpTo4(dataChunkHeaderSize + chunk.data().payloadLength());
         }
         return sum;
     }

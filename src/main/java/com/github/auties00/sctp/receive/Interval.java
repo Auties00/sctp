@@ -15,7 +15,9 @@
 package com.github.auties00.sctp.receive;
 
 import com.github.auties00.sctp.PayloadProtocolId;
+import com.github.auties00.sctp.packet.DataFragment;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 
 /**
@@ -58,9 +60,10 @@ final class Interval<K extends ReassemblyKey<K>> {
     PayloadProtocolId ppid;
 
     /**
-     * The payload data chunks that make up this interval.
+     * The fragments that make up this interval, in order; each references its user data without a
+     * copy.
      */
-    final ArrayDeque<byte[]> payload;
+    final ArrayDeque<DataFragment> payload;
 
     /**
      * Creates an interval spanning a single chunk.
@@ -70,9 +73,9 @@ final class Interval<K extends ReassemblyKey<K>> {
      * @param hasBeginning whether this interval contains the beginning of a message
      * @param hasEnd       whether this interval contains the end of a message
      * @param ppid         the payload protocol identifier of the message
-     * @param payload      the payload of the single chunk (not copied)
+     * @param payload      the single fragment (its user data is not copied)
      */
-    Interval(K start, K end, boolean hasBeginning, boolean hasEnd, PayloadProtocolId ppid, byte[] payload) {
+    Interval(K start, K end, boolean hasBeginning, boolean hasEnd, PayloadProtocolId ppid, DataFragment payload) {
         this.start = start;
         this.end = end;
         this.hasBeginning = hasBeginning;
@@ -83,27 +86,28 @@ final class Interval<K extends ReassemblyKey<K>> {
     }
 
     /**
-     * Consumes the interval and returns the assembled payload. If the interval holds a single
-     * chunk, its buffer is returned directly without copying; otherwise all chunks are
-     * concatenated into a new array. In both cases the payload deque is drained.
+     * Consumes the interval and returns the assembled payload as a read-only buffer positioned at
+     * zero. If the interval holds a single chunk, the buffer is a view of that chunk's user data,
+     * not a copy; otherwise all chunks are concatenated into a new array. In both cases the
+     * payload deque is drained.
      *
      * @return the assembled payload
      */
-    byte[] collectPayload() {
+    ByteBuffer collectPayload() {
         if (payload.size() == 1) {
-            return payload.pollFirst();
+            return payload.pollFirst().payloadBuffer();
         }
         var totalPayloadLength = 0;
         for (var part : payload) {
-            totalPayloadLength += part.length;
+            totalPayloadLength += part.payloadLength();
         }
         var result = new byte[totalPayloadLength];
         var offset = 0;
-        byte[] part;
+        DataFragment part;
         while ((part = payload.pollFirst()) != null) {
-            System.arraycopy(part, 0, result, offset, part.length);
-            offset += part.length;
+            part.copyPayloadTo(result, offset);
+            offset += part.payloadLength();
         }
-        return result;
+        return ByteBuffer.wrap(result).asReadOnlyBuffer();
     }
 }

@@ -198,7 +198,7 @@ public final class ReassemblyQueue {
         if (deferredResetStreams != null) {
             if (tsn.compareTo(deferredResetStreams.senderLastAssignedTsn()) > 0
                     && deferredResetStreams.streams().contains(data.streamKey().id())) {
-                queuedBytes += data.payload().length;
+                queuedBytes += data.payloadLength();
                 deferredResetStreams.deferredOperations()
                         .add(new DeferredOperation.Data(tsn, data));
                 return;

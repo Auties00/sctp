@@ -470,30 +470,29 @@ public final class SendQueue {
         var lifecycleId = isEnd ? item.attributes.lifecycleId() : null;
         item.currentFsn = item.currentFsn.plus(1);
         byte[] payload;
+        int payloadOffset;
         if (item.streaming != null) {
             payload = item.streaming.takeBytes(size);
+            payloadOffset = 0;
         } else {
             var messagePayload = item.message.payload();
-            // When the fragment spans an entire heap payload whose backing array is exactly the
-            // message bytes, hand the original array through instead of copying it: DataFragment is
-            // immutable and Message payload ownership is documented as transferred to the socket on
-            // send. Every other case (partial fragments, sliced heap buffers, read-only or direct
-            // buffers) takes the one owned copy that reliable delivery requires, through a bulk
-            // absolute get that never mutates the buffer's position or limit.
-            if (item.remainingOffset == 0
-                    && size == messagePayload.remaining()
-                    && messagePayload.hasArray()
-                    && messagePayload.arrayOffset() == 0
-                    && messagePayload.position() == 0
-                    && messagePayload.array().length == size) {
+            // A heap payload is referenced, every fragment a range of the message's own array:
+            // DataFragment is immutable and Message payload ownership is documented as transferred
+            // to the socket on send. A read-only or direct buffer takes the one owned copy that
+            // reliable delivery requires, through a bulk absolute get that never mutates the
+            // buffer's position or limit.
+            if (messagePayload.hasArray()) {
                 payload = messagePayload.array();
+                payloadOffset = messagePayload.arrayOffset() + messagePayload.position()
+                        + item.remainingOffset;
             } else {
                 payload = new byte[size];
+                payloadOffset = 0;
                 messagePayload.get(messagePayload.position() + item.remainingOffset, payload, 0, size);
             }
         }
-        bufferedAmount.subtract(payload.length);
-        stream.bufferedAmount.subtract(payload.length);
+        bufferedAmount.subtract(size);
+        stream.bufferedAmount.subtract(size);
 
         var streamKey = new StreamKey(item.attributes.unordered(), streamId);
         var ssn = item.ssn != null ? item.ssn : new StreamSequenceNumber(0);
@@ -512,6 +511,8 @@ public final class SendQueue {
                 fsn,
                 item.message.payloadProtocol(),
                 payload,
+                payloadOffset,
+                size,
                 isBeginning,
                 isEnd);
 

@@ -215,9 +215,9 @@ final class InterleavedReassembly implements ReassemblyStrategy {
                 var ppid = interval.ppid;
                 var payload = interval.collectPayload();
 
-                assembledBytes += payload.length;
+                assembledBytes += payload.remaining();
                 onReassembled.accept(new Message(streamId, ppid,
-                        ByteBuffer.wrap(payload).asReadOnlyBuffer()));
+                        payload));
                 nextMid = nextMid.plus(1);
             }
 
@@ -242,14 +242,14 @@ final class InterleavedReassembly implements ReassemblyStrategy {
             if (data.mid().equals(nextMid) && data.isBeginning() && data.isEnd()) {
                 // Fastpath for already assembled chunks.
                 onReassembled.accept(new Message(streamId, data.ppid(),
-                        ByteBuffer.wrap(data.payload()).asReadOnlyBuffer()));
+                        data.payloadBuffer()));
                 nextMid = nextMid.plus(1);
                 var assembled = tryAssembleNext(onReassembled);
                 return -assembled;
             }
 
             var key = new InterleavedKey(data.mid(), data.fsn());
-            var queuedBytes = data.payload().length;
+            var queuedBytes = data.payloadLength();
             intervals.add(key, data);
             var assembled = tryAssembleNext(onReassembled);
             return queuedBytes - assembled;
@@ -281,22 +281,22 @@ final class InterleavedReassembly implements ReassemblyStrategy {
             if (data.isBeginning() && data.isEnd()) {
                 // Fast path: reassemble directly.
                 onReassembled.accept(new Message(data.streamKey().id(), data.ppid(),
-                        ByteBuffer.wrap(data.payload()).asReadOnlyBuffer()));
+                        data.payloadBuffer()));
                 return 0;
             }
 
             var key = new InterleavedKey(data.mid(), data.fsn());
-            var queuedBytes = data.payload().length;
+            var queuedBytes = data.payloadLength();
             var idx = intervals.add(key, data);
 
             var interval = intervals.popIfComplete(idx);
             if (interval != null) {
                 var ppid = interval.ppid;
                 var payload = interval.collectPayload();
-                var totalPayloadLength = payload.length;
+                var totalPayloadLength = payload.remaining();
 
                 onReassembled.accept(new Message(streamId, ppid,
-                        ByteBuffer.wrap(payload).asReadOnlyBuffer()));
+                        payload));
                 return queuedBytes - totalPayloadLength;
             } else {
                 return queuedBytes;

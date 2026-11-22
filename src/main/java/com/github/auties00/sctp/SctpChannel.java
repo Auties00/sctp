@@ -80,11 +80,9 @@ import java.util.random.RandomGenerator;
  * {@link SuspendException} subtype. Association death is an event as well: poll
  * {@link SocketEvent.Aborted}.
  *
- * <p><strong>Receive payload lend contract.</strong> The payload of a {@link Message} returned by
- * {@link #pollMessage()} is a read-only {@link ByteBuffer} <em>lent</em> by the channel: it is
- * guaranteed valid only until the next {@code pollMessage} call returns, and reading it after
- * that point is undefined. Callers that keep message payloads must copy the bytes out first. On
- * the send path, payload buffers are handed over to the channel following the {@link Message}
+ * <p><strong>Receive payload contract.</strong> The payload of a {@link Message} returned by
+ * {@link #pollMessage()} is a read-only {@link ByteBuffer} over memory the channel never modifies
+ * or reuses: the caller may keep it, and hand it on, without copying it. On the send path, payload buffers are handed over to the channel following the {@link Message}
  * contract: the bytes between position and limit must not be modified once a send operation is
  * invoked.
  *
@@ -925,7 +923,7 @@ public final class SctpChannel implements AutoCloseable {
             if (read == 0) {
                 break;
             }
-            engine.handleInput(Arrays.copyOfRange(receiveBuffer.array(), 0, read));
+            engine.handleInput(Arrays.copyOfRange(receiveBuffer.array(), 0, read), true);
             drainEngine();
         }
         drainEngine();
@@ -988,9 +986,8 @@ public final class SctpChannel implements AutoCloseable {
     /**
      * Returns the next fully reassembled received message, if any.
      *
-     * <p>The returned message's payload is a read-only buffer lent by the channel: it is valid
-     * only until the next {@code pollMessage} call returns; use-after is undefined. Copy the
-     * bytes out to keep them.
+     * <p>The returned message's payload is a read-only buffer the channel never modifies or
+     * reuses, so it may be kept without a copy.
      *
      * @return the next received message, or an empty optional if none are ready
      */
@@ -1521,8 +1518,8 @@ public final class SctpChannel implements AutoCloseable {
 
     /**
      * Returns a received message honoring the public receive contract: the payload is a
-     * read-only view of the engine's buffer (the lend contract) and the message carries the
-     * handle of the stream it arrived on.
+     * read-only view of the engine's buffer, which nothing writes to afterwards, and the message
+     * carries the handle of the stream it arrived on.
      *
      * @param message the message produced by the engine
      * @return the message with a read-only payload and its stream handle
