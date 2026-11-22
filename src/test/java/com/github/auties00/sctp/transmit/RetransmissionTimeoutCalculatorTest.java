@@ -22,6 +22,8 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 class RetransmissionTimeoutCalculatorTest {
     private static final Duration INITIAL_RTO = Duration.ofMillis(200);
@@ -43,6 +45,30 @@ class RetransmissionTimeoutCalculatorTest {
     void hasValidInitialRto() {
         var rto = new RetransmissionTimeoutCalculator(makeOptions());
         assertEquals(INITIAL_RTO, rto.rto());
+    }
+
+    @Test
+    void reusesTheSrttUntilAMeasurementChangesIt() {
+        var rto = new RetransmissionTimeoutCalculator(makeOptions());
+        rto.observeRto(Duration.ofMillis(124));
+        var srtt = rto.srtt();
+        assertSame(srtt, rto.srtt());
+        rto.observeRto(Duration.ofMillis(300));
+        assertNotSame(srtt, rto.srtt());
+        assertEquals(rto.srtt(), rto.srtt());
+    }
+
+    @Test
+    void reusesAClampedRto() {
+        var rto = new RetransmissionTimeoutCalculator(makeOptions());
+        rto.observeRto(Duration.ofMillis(1));
+        var clamped = rto.rto();
+        for (var i = 0; i < 100; i++) {
+            rto.observeRto(Duration.ofMillis(1));
+            assertSame(clamped, rto.rto());
+        }
+        rto.observeRto(Duration.ofMillis(700));
+        assertNotSame(clamped, rto.rto());
     }
 
     @Test

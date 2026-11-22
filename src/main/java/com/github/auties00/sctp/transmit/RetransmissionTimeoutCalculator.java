@@ -53,6 +53,17 @@ public final class RetransmissionTimeoutCalculator {
     private Duration rto;
 
     /**
+     * The seconds {@link #rto} was last computed from, or NaN until a measurement sets it.
+     */
+    private double rtoSeconds;
+
+    /**
+     * {@link #srtt} as a {@link Duration}, or {@code null} until {@link #srtt()} asks for it
+     * after a measurement changed it, so a measurement allocates nothing for it.
+     */
+    private Duration srttDuration;
+
+    /**
      * Creates a new RTO estimator, initialized from the RTO-related options.
      *
      * @param options the socket options
@@ -67,6 +78,7 @@ public final class RetransmissionTimeoutCalculator {
         this.srtt = Durations.toSecondsDouble(options.rtoInitial());
         this.rttVar = 0.0;
         this.rto = options.rtoInitial();
+        this.rtoSeconds = Double.NaN;
     }
 
     /**
@@ -84,7 +96,12 @@ public final class RetransmissionTimeoutCalculator {
      * @return the current smoothed RTT
      */
     public Duration srtt() {
-        return Durations.ofSecondsDouble(srtt);
+        var current = srttDuration;
+        if (current == null) {
+            current = Durations.ofSecondsDouble(srtt);
+            srttDuration = current;
+        }
+        return current;
     }
 
     /**
@@ -111,13 +128,20 @@ public final class RetransmissionTimeoutCalculator {
             srtt = (1.0 - RTO_ALPHA) * srtt + RTO_ALPHA * rtt;
         }
 
+        srttDuration = null;
+
         if (rttVar < minRttVariance) {
             rttVar = minRttVariance;
         }
 
         // Clamp RTO between min and max.
         var newRto = Math.clamp(srtt + 4.0 * rttVar, minRto, maxRto);
-        this.rto = Durations.ofSecondsDouble(newRto);
+        // An RTO clamped to its bounds, as on a short path, repeats sample after sample, so its
+        // Duration is kept rather than rebuilt
+        if (newRto != rtoSeconds) {
+            this.rto = Durations.ofSecondsDouble(newRto);
+            this.rtoSeconds = newRto;
+        }
 
         if (RttMeasuredEvent.enabled()) {
             var event = new RttMeasuredEvent();

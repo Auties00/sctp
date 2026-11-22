@@ -18,7 +18,10 @@ package com.github.auties00.sctp.transmit;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Duration;
+import java.util.SplittableRandom;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -58,20 +61,51 @@ class DurationsTest {
         assertEquals(Duration.ofNanos(2_929_688), Durations.ofSecondsDouble(0.0029296875));
     }
 
+    /**
+     * The conversion through {@link BigDecimal} the allocation-free path must match exactly.
+     */
+    private static Duration reference(double seconds) {
+        var nanos = new BigDecimal(seconds).multiply(BigDecimal.valueOf(1_000_000_000L))
+                .setScale(0, RoundingMode.HALF_EVEN).toBigIntegerExact();
+        var parts = nanos.divideAndRemainder(java.math.BigInteger.valueOf(1_000_000_000L));
+        return Duration.ofSeconds(parts[0].longValueExact(), parts[1].longValue());
+    }
+
+    @Test
+    void ofSecondsDoubleMatchesTheExactConversionOnRandomValues() {
+        var random = new SplittableRandom(0x5C7FL);
+        for (var i = 0; i < 1_000_000; i++) {
+            // Uniform bits over every exponent up to the fast path's bound, and uniform values
+            // over the range RTOs live in
+            var seconds = i % 2 == 0
+                    ? Math.scalb(1.0 + random.nextDouble(), random.nextInt(-40, 22))
+                    : random.nextDouble(0.0, 120.0);
+            assertEquals(reference(seconds), Durations.ofSecondsDouble(seconds), () -> "seconds " + seconds);
+        }
+    }
+
+    @Test
+    void ofSecondsDoubleMatchesTheExactConversionAroundTies() {
+        var random = new SplittableRandom(0x71E5L);
+        for (var i = 0; i < 200_000; i++) {
+            // k / 2^m with a fractional part of exactly half a nanosecond for some products, and
+            // the doubles either side of each, whose exact products straddle the tie
+            var tie = (2 * random.nextLong(0, 1L << 30) + 1) / Math.scalb(1.0, random.nextInt(10, 31));
+            for (var seconds : new double[]{tie, Math.nextUp(tie), Math.nextDown(tie)}) {
+                assertEquals(reference(seconds), Durations.ofSecondsDouble(seconds), () -> "seconds " + seconds);
+            }
+        }
+        var limit = 0x1p52 / 1e9;
+        for (var seconds : new double[]{Math.nextDown(limit), limit, Math.nextUp(limit), Double.MIN_VALUE,
+                Double.MIN_NORMAL}) {
+            assertEquals(reference(seconds), Durations.ofSecondsDouble(seconds), () -> "seconds " + seconds);
+        }
+    }
+
     @Test
     void ofSecondsDoubleHandlesValuesWhoseTotalNanosOverflowLong() {
         // 1e10 seconds == 1e19 nanoseconds, which does not fit in a long.
         assertEquals(Duration.ofSeconds(10_000_000_000L), Durations.ofSecondsDouble(1e10));
-    }
-
-    /** The exact rounding, through BigDecimal: the real value of the double times 1e9, half to even. */
-    private static Duration reference(double seconds) {
-        var nanos = new java.math.BigDecimal(seconds)
-                .multiply(java.math.BigDecimal.valueOf(1_000_000_000L))
-                .setScale(0, java.math.RoundingMode.HALF_EVEN)
-                .toBigIntegerExact()
-                .divideAndRemainder(java.math.BigInteger.valueOf(1_000_000_000L));
-        return Duration.ofSeconds(nanos[0].longValueExact(), nanos[1].longValue());
     }
 
     @Test
