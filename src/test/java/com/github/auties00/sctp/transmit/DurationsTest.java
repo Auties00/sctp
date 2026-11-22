@@ -64,6 +64,38 @@ class DurationsTest {
         assertEquals(Duration.ofSeconds(10_000_000_000L), Durations.ofSecondsDouble(1e10));
     }
 
+    /** The exact rounding, through BigDecimal: the real value of the double times 1e9, half to even. */
+    private static Duration reference(double seconds) {
+        var nanos = new java.math.BigDecimal(seconds)
+                .multiply(java.math.BigDecimal.valueOf(1_000_000_000L))
+                .setScale(0, java.math.RoundingMode.HALF_EVEN)
+                .toBigIntegerExact()
+                .divideAndRemainder(java.math.BigInteger.valueOf(1_000_000_000L));
+        return Duration.ofSeconds(nanos[0].longValueExact(), nanos[1].longValue());
+    }
+
+    @Test
+    void ofSecondsDoubleMatchesExactRounding() {
+        var random = new java.util.Random(20261122);
+        for (var i = 0; i < 200_000; i++) {
+            var seconds = switch (i % 5) {
+                case 0 -> random.nextDouble();
+                case 1 -> random.nextDouble() * 60;
+                case 2 -> random.nextDouble() * 1e6;
+                // half-nanosecond ties and their neighbours
+                case 3 -> Math.scalb((double) random.nextInt(1 << 20), -random.nextInt(31));
+                default -> Math.nextAfter((random.nextInt(2_000_000) + 0.5) / 1e9,
+                        random.nextBoolean() ? 1 : -1);
+            };
+            assertEquals(reference(seconds), Durations.ofSecondsDouble(seconds), () -> "seconds " + seconds);
+        }
+        for (var seconds : new double[]{0x1p62, Math.nextDown(0x1p63), 0x1p53, 0x1p53 + 2, 4503599627370495.5,
+                Math.nextDown(1.0), Math.nextDown(0.5e-9), Double.MIN_VALUE, Double.MIN_NORMAL}) {
+            assertEquals(reference(seconds), Durations.ofSecondsDouble(seconds), () -> "seconds " + seconds);
+        }
+        assertThrows(IllegalArgumentException.class, () -> Durations.ofSecondsDouble(0x1p63));
+    }
+
     @Test
     void ofSecondsDoubleAcceptsNegativeZero() {
         assertEquals(Duration.ZERO, Durations.ofSecondsDouble(-0.0));

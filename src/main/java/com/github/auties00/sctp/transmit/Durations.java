@@ -14,9 +14,6 @@
 
 package com.github.auties00.sctp.transmit;
 
-import java.math.BigDecimal;
-import java.math.BigInteger;
-import java.math.RoundingMode;
 import java.time.Duration;
 
 /**
@@ -25,9 +22,6 @@ import java.time.Duration;
  * estimator, whose tests assert exact millisecond values, so bit-for-bit parity matters.
  */
 public final class Durations {
-    private static final BigDecimal NANOS_PER_SECOND = BigDecimal.valueOf(1_000_000_000L);
-    private static final BigInteger NANOS_PER_SECOND_BIG = BigInteger.valueOf(1_000_000_000L);
-
     private Durations() {
         throw new UnsupportedOperationException("Durations is a utility class");
     }
@@ -60,20 +54,29 @@ public final class Durations {
             throw new IllegalArgumentException(
                     "can not convert float seconds to Duration: value is negative");
         }
-        // new BigDecimal(double) is exact, so this rounds the exact real value of "seconds"
-        // multiplied by 1e9 to the nearest nanosecond, ties to even, just like upstream.
-        var totalNanos = new BigDecimal(seconds)
-                .multiply(NANOS_PER_SECOND)
-                .setScale(0, RoundingMode.HALF_EVEN)
-                .toBigIntegerExact();
-        var secondsAndNanos = totalNanos.divideAndRemainder(NANOS_PER_SECOND_BIG);
-        try {
-            return Duration.ofSeconds(secondsAndNanos[0].longValueExact(), secondsAndNanos[1].longValue());
-        } catch (ArithmeticException exception) {
+        if (seconds >= 0x1p63) {
             throw new IllegalArgumentException(
-                    "can not convert float seconds to Duration: value is either too big or NaN",
-                    exception);
+                    "can not convert float seconds to Duration: value is either too big or NaN");
         }
+        // The RTO estimator converts on every SACK, so this stays exact without BigDecimal. The
+        // whole seconds and the fraction are both exact (subtracting the integer part of a double
+        // is exact); the fraction times 1e9 is p plus the exact residual err (an FMA), and only
+        // a rounding of p that lands on a half-integer needs err to break the tie.
+        var whole = Math.floor(seconds);
+        var fraction = seconds - whole;
+        var product = fraction * 1e9;
+        var residual = Math.fma(fraction, 1e9, -product);
+        var rounded = Math.rint(product);
+        var difference = product - rounded;
+        if (difference == 0.5) {
+            rounded = residual > 0 || (residual == 0 && Math.rint(rounded / 2) * 2 != rounded)
+                    ? rounded + 1 : rounded;
+        } else if (difference == -0.5) {
+            rounded = residual < 0 || (residual == 0 && Math.rint(rounded / 2) * 2 != rounded)
+                    ? rounded - 1 : rounded;
+        }
+        // Duration.ofSeconds carries a rounded fraction of exactly 1e9 into the seconds
+        return Duration.ofSeconds((long) whole, (long) rounded);
     }
 
     /**
