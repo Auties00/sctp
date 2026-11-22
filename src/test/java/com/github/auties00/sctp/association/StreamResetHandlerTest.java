@@ -25,7 +25,11 @@ import com.github.auties00.sctp.timer.SocketTime;
 import com.github.auties00.sctp.StreamId;
 import com.github.auties00.sctp.sequence.StreamSequenceNumber;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
+import com.github.auties00.sctp.packet.parameter.AddIncomingStreamsRequestParameter;
+import com.github.auties00.sctp.packet.parameter.AddOutgoingStreamsRequestParameter;
 import com.github.auties00.sctp.packet.parameter.IncomingSsnResetRequestParameter;
+import com.github.auties00.sctp.packet.parameter.Parameter;
+import com.github.auties00.sctp.packet.parameter.SsnTsnResetRequestParameter;
 import com.github.auties00.sctp.packet.parameter.OutgoingSsnResetRequestParameter;
 import com.github.auties00.sctp.packet.chunk.ReConfigChunk;
 import com.github.auties00.sctp.packet.parameter.ReconfigurationResponseParameter;
@@ -1003,5 +1007,56 @@ class StreamResetHandlerTest {
                 fail("Unexpected IncomingStreamsReset event: " + event);
             }
         }
+    }
+
+    private static java.util.stream.Stream<Parameter> unsupportedRequests(int requestSeqNbr) {
+        return java.util.stream.Stream.of(
+                new AddOutgoingStreamsRequestParameter(requestSeqNbr, 16),
+                new AddIncomingStreamsRequestParameter(requestSeqNbr, 16),
+                new SsnTsnResetRequestParameter(requestSeqNbr));
+    }
+
+    @org.junit.jupiter.api.DisplayName("answers SSN/TSN Reset and Add Streams requests with Denied, again on a retransmission")
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("unsupportedRequestsAtTen")
+    void unsupportedRequestIsDenied(Parameter request) {
+        var t = createTestObjects(new TransmissionSequenceNumber(0), new TransmissionSequenceNumber(10));
+
+        t.handler().handleReconfig(SocketTime.zero(), new ReConfigChunk(List.of(request)));
+        var resp = expectSentReconfigResponse(t.events(), t.association().options);
+        assertEquals(10, resp.responseSeqNbr());
+        assertEquals(ReconfigurationResponseParameter.Result.DENIED, resp.result());
+
+        t.handler().handleReconfig(SocketTime.zero(), new ReConfigChunk(List.of(request)));
+        var again = expectSentReconfigResponse(t.events(), t.association().options);
+        assertEquals(10, again.responseSeqNbr());
+        assertEquals(ReconfigurationResponseParameter.Result.DENIED, again.result());
+
+        // The denied request consumed its sequence number: the peer's next request is accepted.
+        t.handler().handleReconfig(SocketTime.zero(), new ReConfigChunk(List.of(
+                new IncomingSsnResetRequestParameter(11, List.of(new StreamId(1))))));
+        var next = expectSentReconfigResponse(t.events(), t.association().options);
+        assertEquals(11, next.responseSeqNbr());
+        assertEquals(ReconfigurationResponseParameter.Result.SUCCESS_NOTHING_TO_DO, next.result());
+    }
+
+    private static java.util.stream.Stream<Parameter> unsupportedRequestsAtTen() {
+        return unsupportedRequests(10);
+    }
+
+    @org.junit.jupiter.api.DisplayName("answers an unsupported request with a bad sequence number as such")
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("unsupportedRequestsAtTwenty")
+    void unsupportedRequestWithBadSequenceNumber(Parameter request) {
+        var t = createTestObjects(new TransmissionSequenceNumber(0), new TransmissionSequenceNumber(10));
+
+        t.handler().handleReconfig(SocketTime.zero(), new ReConfigChunk(List.of(request)));
+        var resp = expectSentReconfigResponse(t.events(), t.association().options);
+        assertEquals(20, resp.responseSeqNbr());
+        assertEquals(ReconfigurationResponseParameter.Result.ERROR_BAD_SEQUENCE_NUMBER, resp.result());
+    }
+
+    private static java.util.stream.Stream<Parameter> unsupportedRequestsAtTwenty() {
+        return unsupportedRequests(20);
     }
 }

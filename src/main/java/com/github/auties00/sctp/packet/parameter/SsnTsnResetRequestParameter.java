@@ -15,17 +15,25 @@
 package com.github.auties00.sctp.packet.parameter;
 
 import com.github.auties00.sctp.packet.ChunkParseException;
+import com.github.auties00.sctp.packet.Wire;
 
 /**
  * SSN/TSN Reset Request Parameter, from
- * <a href="https://datatracker.ietf.org/doc/html/rfc6525#section-4">RFC 6525, section 4</a>.
+ * <a href="https://datatracker.ietf.org/doc/html/rfc6525#section-4.3">RFC 6525, section 4.3</a>.
  *
- * <p>This parameter is unhandled, but known by type: its payload is mapped to an opaque
- * {@link UnknownParameter}.
+ * <pre>
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |     Parameter Type = 15       |      Parameter Length = 8     |
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |         Re-configuration Request Sequence Number              |
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * </pre>
  *
- * @param parameter the opaque payload
+ * <p>This implementation never resets its TSNs: a received request is answered "Denied".
+ *
+ * @param requestSeqNbr the Re-configuration Request Sequence Number, as raw u32 bits
  */
-public record SsnTsnResetRequestParameter(UnknownParameter parameter) implements Parameter {
+public record SsnTsnResetRequestParameter(int requestSeqNbr) implements Parameter {
     /**
      * The parameter type of this parameter.
      */
@@ -36,19 +44,39 @@ public record SsnTsnResetRequestParameter(UnknownParameter parameter) implements
      *
      * @param raw the raw parameter to parse
      * @return the parsed parameter
-     * @throws ChunkParseException never; declared for uniformity with the other parameters
+     * @throws ChunkParseException with kind {@link ChunkParseException.Kind#INVALID_TYPE} if the
+     *                             raw parameter is not an SSN/TSN Reset Request parameter, or
+     *                             with kind {@link ChunkParseException.Kind#INVALID_LENGTH} if the
+     *                             value is not 4 bytes long
      */
     public static SsnTsnResetRequestParameter parse(RawParameter raw) throws ChunkParseException {
-        return new SsnTsnResetRequestParameter(UnknownParameter.parse(raw));
+        if (raw.type() != TYPE) {
+            throw new ChunkParseException(ChunkParseException.Kind.INVALID_TYPE);
+        }
+        if (raw.valueLength() != 4) {
+            throw new ChunkParseException(ChunkParseException.Kind.INVALID_LENGTH);
+        }
+        return new SsnTsnResetRequestParameter(raw.readU32(0));
     }
 
     @Override
     public void serializeTo(byte[] output, int offset) {
-        parameter.serializeTo(output, offset);
+        var valueOffset = Parameter.writeParameterHeader(TYPE, valueSize(), output, offset);
+        Wire.writeU32(output, valueOffset, requestSeqNbr);
     }
 
     @Override
     public int valueSize() {
-        return parameter.valueSize();
+        return 4;
+    }
+
+    /**
+     * Returns the display string of this parameter.
+     *
+     * @return the display string
+     */
+    @Override
+    public String toString() {
+        return "SSN/TSN Reset Request, req_seq_nbr=" + Integer.toUnsignedString(requestSeqNbr);
     }
 }

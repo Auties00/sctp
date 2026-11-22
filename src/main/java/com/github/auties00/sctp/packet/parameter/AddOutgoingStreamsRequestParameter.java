@@ -15,40 +15,86 @@
 package com.github.auties00.sctp.packet.parameter;
 
 import com.github.auties00.sctp.packet.ChunkParseException;
+import com.github.auties00.sctp.packet.Wire;
 
 /**
  * Add Outgoing Streams Request Parameter, from
- * <a href="https://datatracker.ietf.org/doc/html/rfc6525#section-4">RFC 6525, section 4</a>.
+ * <a href="https://datatracker.ietf.org/doc/html/rfc6525#section-4.5">RFC 6525, section 4.5</a>.
  *
- * <p>This parameter is unhandled, but known by type: its payload is mapped to an opaque
- * {@link UnknownParameter}.
+ * <pre>
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |     Parameter Type = 17       |      Parameter Length = 12    |
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |          Re-configuration Request Sequence Number             |
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |      Number of new streams    |         Reserved              |
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * </pre>
  *
- * @param parameter the opaque payload
+ * <p>This implementation never grows its streams: a received request is answered "Denied".
+ *
+ * @param requestSeqNbr      the Re-configuration Request Sequence Number, as raw u32 bits
+ * @param numberOfNewStreams the number of outgoing streams to add, an unsigned 16-bit value in the
+ *                           range {@code [0, 65535]}
  */
-public record AddOutgoingStreamsRequestParameter(UnknownParameter parameter) implements Parameter {
+public record AddOutgoingStreamsRequestParameter(int requestSeqNbr, int numberOfNewStreams) implements Parameter {
     /**
      * The parameter type of this parameter.
      */
     public static final int TYPE = 17;
 
     /**
+     * Validates the stream count.
+     *
+     * @throws IllegalArgumentException if {@code numberOfNewStreams} is not an unsigned 16-bit value
+     */
+    public AddOutgoingStreamsRequestParameter {
+        if (numberOfNewStreams < 0 || numberOfNewStreams > 0xFFFF) {
+            throw new IllegalArgumentException("numberOfNewStreams out of range: " + numberOfNewStreams);
+        }
+    }
+
+    /**
      * Parses a raw parameter into this type.
      *
      * @param raw the raw parameter to parse
      * @return the parsed parameter
-     * @throws ChunkParseException never; declared for uniformity with the other parameters
+     * @throws ChunkParseException with kind {@link ChunkParseException.Kind#INVALID_TYPE} if the
+     *                             raw parameter is not an Add Outgoing Streams Request parameter, or
+     *                             with kind {@link ChunkParseException.Kind#INVALID_LENGTH} if the
+     *                             value is not 8 bytes long
      */
     public static AddOutgoingStreamsRequestParameter parse(RawParameter raw) throws ChunkParseException {
-        return new AddOutgoingStreamsRequestParameter(UnknownParameter.parse(raw));
+        if (raw.type() != TYPE) {
+            throw new ChunkParseException(ChunkParseException.Kind.INVALID_TYPE);
+        }
+        if (raw.valueLength() != 8) {
+            throw new ChunkParseException(ChunkParseException.Kind.INVALID_LENGTH);
+        }
+        return new AddOutgoingStreamsRequestParameter(raw.readU32(0), raw.readU16(4));
     }
 
     @Override
     public void serializeTo(byte[] output, int offset) {
-        parameter.serializeTo(output, offset);
+        var valueOffset = Parameter.writeParameterHeader(TYPE, valueSize(), output, offset);
+        Wire.writeU32(output, valueOffset, requestSeqNbr);
+        Wire.writeU16(output, valueOffset + 4, numberOfNewStreams);
+        Wire.writeU16(output, valueOffset + 6, 0);
     }
 
     @Override
     public int valueSize() {
-        return parameter.valueSize();
+        return 8;
+    }
+
+    /**
+     * Returns the display string of this parameter.
+     *
+     * @return the display string
+     */
+    @Override
+    public String toString() {
+        return "Add Outgoing Streams Request, req_seq_nbr=" + Integer.toUnsignedString(requestSeqNbr)
+                + ", new_streams=" + numberOfNewStreams;
     }
 }

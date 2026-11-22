@@ -19,10 +19,7 @@ import com.github.auties00.sctp.packet.ChunkParseException;
 /**
  * A parameter of an unrecognized type, preserved as-is: type and value bytes pass through parsing
  * and serialization untouched.
- *
- * <p>Besides representing truly unrecognized parameters, this type also carries the payload of the
- * known-by-type-but-unhandled parameters ({@link SsnTsnResetRequestParameter},
- * {@link AddOutgoingStreamsRequestParameter} and {@link AddIncomingStreamsRequestParameter}).
+
  *
  * @param type  the parameter type, an unsigned 16-bit value in the range {@code [0, 65535]}
  * @param value the parameter value, without TLV header or padding

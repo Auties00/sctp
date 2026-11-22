@@ -19,11 +19,14 @@ import com.github.auties00.sctp.exception.ResetStreamsException;
 import com.github.auties00.sctp.SocketEvent;
 import com.github.auties00.sctp.timer.SocketTime;
 import com.github.auties00.sctp.StreamId;
+import com.github.auties00.sctp.packet.parameter.AddIncomingStreamsRequestParameter;
+import com.github.auties00.sctp.packet.parameter.AddOutgoingStreamsRequestParameter;
 import com.github.auties00.sctp.packet.parameter.IncomingSsnResetRequestParameter;
 import com.github.auties00.sctp.packet.parameter.OutgoingSsnResetRequestParameter;
 import com.github.auties00.sctp.packet.parameter.Parameter;
 import com.github.auties00.sctp.packet.chunk.ReConfigChunk;
 import com.github.auties00.sctp.packet.parameter.ReconfigurationResponseParameter;
+import com.github.auties00.sctp.packet.parameter.SsnTsnResetRequestParameter;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -129,6 +132,12 @@ final class StreamResetHandler {
                         handleIncomingResetRequest(tcb, req, responses);
                 case ReconfigurationResponseParameter resp ->
                         handleReconfigurationResponse(tcb, now, resp);
+                case SsnTsnResetRequestParameter req ->
+                        denyRequest(tcb, req.requestSeqNbr(), responses);
+                case AddOutgoingStreamsRequestParameter req ->
+                        denyRequest(tcb, req.requestSeqNbr(), responses);
+                case AddIncomingStreamsRequestParameter req ->
+                        denyRequest(tcb, req.requestSeqNbr(), responses);
                 default -> {
                 }
             }
@@ -245,6 +254,35 @@ final class StreamResetHandler {
                     ReconfigurationResponseParameter.Result.ERROR_BAD_SEQUENCE_NUMBER,
                     Optional.empty()));
         }
+    }
+
+    /**
+     * Answers a received request this implementation does not perform (SSN/TSN Reset, Add
+     * Outgoing Streams or Add Incoming Streams) with "Denied", adding the response parameter to
+     * {@code responses}. Every request must be answered, as
+     * <a href="https://datatracker.ietf.org/doc/html/rfc6525#section-5.2">RFC 6525, section 5.2</a>
+     * requires: an unanswered one is retransmitted by the peer until its error counter aborts the
+     * association. A valid request consumes its sequence number like any other, so a
+     * retransmission of it is answered with the same result and the peer's next request is
+     * accepted.
+     *
+     * @param tcb           the transmission control block of the association
+     * @param requestSeqNbr the Re-configuration Request Sequence Number of the request
+     * @param responses     the response parameters collected for the current RE-CONFIG chunk
+     */
+    private static void denyRequest(TransmissionControlBlock tcb,
+                                    int requestSeqNbr,
+                                    List<Parameter> responses) {
+        var result = switch (validateReqSeqNbr(requestSeqNbr, tcb.lastProcessedReqSeqNbr())) {
+            case VALID -> {
+                tcb.setLastProcessedReqSeqNbr(requestSeqNbr);
+                tcb.setLastProcessedReqResult(ReconfigurationResponseParameter.Result.DENIED);
+                yield ReconfigurationResponseParameter.Result.DENIED;
+            }
+            case RETRANSMISSION -> tcb.lastProcessedReqResult();
+            case BAD_SEQUENCE_NUMBER -> ReconfigurationResponseParameter.Result.ERROR_BAD_SEQUENCE_NUMBER;
+        };
+        responses.add(new ReconfigurationResponseParameter(requestSeqNbr, result, Optional.empty()));
     }
 
     /**

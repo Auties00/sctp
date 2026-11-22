@@ -49,7 +49,8 @@ import java.util.OptionalInt;
  *                                                 can't be currently increased in run-time as
  *                                                 "Add Incoming Streams Request" in
  *                                                 <a href="https://datatracker.ietf.org/doc/html/rfc6525">RFC 6525</a>
- *                                                 isn't supported. The socket implementation
+ *                                                 isn't supported (a peer's request is answered
+ *                                                 "Denied"). The socket implementation
  *                                                 doesn't have any per-stream fixed costs, which
  *                                                 is why the default value is set to be the
  *                                                 maximum value (default: 65535)
@@ -58,7 +59,8 @@ import java.util.OptionalInt;
  *                                                 can't be currently increased in run-time as
  *                                                 "Add Outgoing Streams Request" in
  *                                                 <a href="https://datatracker.ietf.org/doc/html/rfc6525">RFC 6525</a>
- *                                                 isn't supported. The socket implementation
+ *                                                 isn't supported (a peer's request is answered
+ *                                                 "Denied"). The socket implementation
  *                                                 doesn't have any per-stream fixed costs, which
  *                                                 is why the default value is set to be the
  *                                                 maximum value (default: 65535)

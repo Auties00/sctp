@@ -24,10 +24,7 @@ import com.github.auties00.sctp.packet.Tlv;
  * Enumerating all supported (and unknown) parameters.
  *
  * <p>Each permitted implementation exposes a {@code TYPE} constant and a static
- * {@code parse(RawParameter)} factory. The three parameters that upstream maps to
- * {@code UnknownParameter} payloads ({@link SsnTsnResetRequestParameter},
- * {@link AddOutgoingStreamsRequestParameter} and {@link AddIncomingStreamsRequestParameter}) are
- * preserved as distinct wrapper records.
+ * {@code parse(RawParameter)} factory.
  */
 public sealed interface Parameter extends Tlv
         permits HeartbeatInfoParameter, StateCookieParameter, OutgoingSsnResetRequestParameter,

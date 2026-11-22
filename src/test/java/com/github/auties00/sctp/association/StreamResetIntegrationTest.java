@@ -29,6 +29,9 @@ import com.github.auties00.sctp.packet.SctpPacket;
 import com.github.auties00.sctp.packet.chunk.DataChunk;
 import com.github.auties00.sctp.packet.chunk.ForwardTsnChunk;
 import com.github.auties00.sctp.packet.chunk.ReConfigChunk;
+import com.github.auties00.sctp.packet.parameter.AddOutgoingStreamsRequestParameter;
+import com.github.auties00.sctp.packet.parameter.ReconfigurationResponseParameter;
+import com.github.auties00.sctp.SocketState;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
@@ -465,5 +468,34 @@ class StreamResetIntegrationTest {
         assertEquals(2, socketZ.messagesReadyCount());
         assertEquals(new PayloadProtocolId(52), socketZ.nextMessage().orElseThrow().payloadProtocol());
         assertEquals(new PayloadProtocolId(53), socketZ.nextMessage().orElseThrow().payloadProtocol());
+    }
+
+    @org.junit.jupiter.api.DisplayName("answers a peer's Add Outgoing Streams request with Denied and keeps the association")
+    @Test
+    void addOutgoingStreamsRequestIsDenied() throws Exception {
+        var options = defaultOptions();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", options);
+        connectSockets(socketA, socketZ);
+
+        var requestSeqNbr = socketZ.association().tcb().myInitialTsn().value();
+        var request = SctpPacket.builder(socketA.verificationTag(), options.localPort(), options.remotePort(), options.mtu())
+                .add(new ReConfigChunk(List.of(new AddOutgoingStreamsRequestParameter(requestSeqNbr, 2048))))
+                .build();
+
+        for (var attempt = 0; attempt < 2; attempt++) {
+            socketA.handleInput(request);
+            var answer = SctpPacket.fromBytes(expectSentPacket(socketA.pollEvent()), options);
+            var reconfig = assertInstanceOf(ReConfigChunk.class, answer.chunks().get(0));
+            var response = assertInstanceOf(ReconfigurationResponseParameter.class, reconfig.parameters().get(0));
+            assertEquals(requestSeqNbr, response.responseSeqNbr());
+            assertEquals(ReconfigurationResponseParameter.Result.DENIED, response.result());
+        }
+
+        assertEquals(SocketState.CONNECTED, socketA.state());
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(new byte[]{1, 2})),
+                SendOptions.defaults());
+        exchangePackets(socketA, socketZ);
+        assertTrue(socketZ.nextMessage().isPresent());
     }
 }
