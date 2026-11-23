@@ -78,6 +78,12 @@ final class TransmissionControlBlock {
     private ResetRequest currentResetRequest;
 
     /**
+     * The "In progress" answers to the current reset request that arrived once the peer had
+     * acknowledged every DATA chunk the request covers, so that it had nothing left to wait for.
+     */
+    private int unwarrantedInProgressAnswers;
+
+    /**
      * For incoming requests: last processed request sequence number, as raw u32 bits.
      */
     private int lastProcessedReqSeqNbr;
@@ -270,6 +276,9 @@ final class TransmissionControlBlock {
      * @param currentResetRequest the new reset request state
      */
     void setCurrentResetRequest(ResetRequest currentResetRequest) {
+        if (currentResetRequest instanceof ResetRequest.None) {
+            unwarrantedInProgressAnswers = 0;
+        }
         this.currentResetRequest = currentResetRequest;
     }
 
@@ -346,6 +355,16 @@ final class TransmissionControlBlock {
     }
 
     /**
+     * Counts an "In progress" answer to the current reset request that the peer sent although it
+     * had acknowledged every DATA chunk the request covers.
+     *
+     * @return the answers of this kind the current request received, this one included
+     */
+    int countUnwarrantedInProgressAnswer() {
+        return ++unwarrantedInProgressAnswers;
+    }
+
+    /**
      * Wraps data in the data chunk variant negotiated for this association: an I-DATA chunk when
      * message interleaving is used, a DATA chunk otherwise.
      *
@@ -395,17 +414,36 @@ final class TransmissionControlBlock {
     }
 
     /**
+     * Returns how many streams one Outgoing SSN Reset Request can list in a RE-CONFIG chunk of at
+     * most {@code bytes} bytes: the chunk header, the parameter's 16 fixed bytes and two bytes per
+     * stream, padded to four bytes.
+     *
+     * @param bytes the room left in the packet
+     * @return the streams that fit, zero when not even one does
+     */
+    static int maxStreamsPerResetRequest(int bytes) {
+        // A 4-byte chunk header, then the parameter's 4-byte header and 12 bytes of sequence
+        // numbers and TSN
+        var room = bytes - 4 - 16;
+        // An odd count is padded by two bytes, so only even counts use the room exactly
+        return room < 4 ? 0 : (room / 4) * 2;
+    }
+
+    /**
      * Starts an outgoing stream reset request for the provided streams: pauses the streams in the
      * retransmission queue, prepares
      * the request with the sender's last assigned TSN, starts the reconfig timer with the current
      * RTO and adds the request to the provided packet.
      *
      * @param now     the current time on the socket's timeline
-     * @param streams the outgoing streams to reset; must not be empty
+     * @param streams the outgoing streams to reset; must not be empty and must fit the packet
+     *                (see {@link #maxStreamsPerResetRequest(int)})
      * @param builder the packet builder to add the RE-CONFIG chunk to
      */
     void startSsnResetRequest(SocketTime now, List<StreamId> streams, SctpPacket.Builder builder) {
         assert !streams.isEmpty();
+        assert streams.size() <= maxStreamsPerResetRequest(builder.bytesRemaining());
+        unwarrantedInProgressAnswers = 0;
         retransmissionQueue.beginResetStreams();
         currentResetRequest = new ResetRequest.Prepared(new PreparedResetRequest(
                 retransmissionQueue.lastAssignedTsn(),

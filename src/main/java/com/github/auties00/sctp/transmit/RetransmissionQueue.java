@@ -684,6 +684,16 @@ public final class RetransmissionQueue {
     }
 
     /**
+     * Returns the highest TSN the peer acknowledged cumulatively: every DATA chunk up to it
+     * reached the peer.
+     *
+     * @return the cumulative TSN ack point
+     */
+    public TransmissionSequenceNumber lastCumulativeAckedTsn() {
+        return outstandingData.lastCumulativeAckedTsn();
+    }
+
+    /**
      * Returns the last TSN that was allocated for sent DATA chunks.
      *
      * @return the last assigned TSN

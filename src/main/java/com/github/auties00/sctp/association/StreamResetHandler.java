@@ -43,6 +43,14 @@ import java.util.Optional;
  * <p>See <a href="https://datatracker.ietf.org/doc/html/rfc6525">RFC 6525</a>.
  */
 final class StreamResetHandler {
+    /**
+     * The "In progress" answers a reset request may receive after the peer acknowledged every
+     * DATA chunk it covers before it fails: such an answer can still cross the acknowledgement on
+     * the wire, so the first ones are retried, but a peer that keeps sending them is not deferring
+     * for any reason RFC 6525 gives.
+     */
+    static final int MAX_UNWARRANTED_IN_PROGRESS_ANSWERS = 2;
+
     private final Association association;
 
     /**
@@ -318,6 +326,19 @@ final class StreamResetHandler {
                     yield new ResetRequest.None();
                 }
                 case IN_PROGRESS -> {
+                    if (tcb.retransmissionQueue().lastCumulativeAckedTsn()
+                            .compareTo(inflight.request().senderLastAssignedTsn()) >= 0
+                            && tcb.countUnwarrantedInProgressAnswer() > MAX_UNWARRANTED_IN_PROGRESS_ANSWERS) {
+                        // From <https://datatracker.ietf.org/doc/html/rfc6525#section-5.2.2>, a
+                        // receiver defers a reset only while the Sender's Last Assigned TSN is above
+                        // its cumulative acknowledgement point. The peer acknowledged that TSN and
+                        // keeps deferring: retrying would block these streams, and every reset
+                        // queued behind them, for as long as it keeps answering so.
+                        association.events.add(new SocketEvent.StreamsResetFailed(
+                                inflight.request().streams()));
+                        association.sendQueue.rollbackResetStreams();
+                        yield new ResetRequest.None();
+                    }
                     tcb.reconfigTimer().setDuration(tcb.rto().rto());
                     tcb.reconfigTimer().start(now);
 

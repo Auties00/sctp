@@ -654,8 +654,22 @@ public final class SendQueue {
      * @return the streams ready to be reset
      */
     public List<StreamId> takeStreamsReadyToReset() {
+        return takeStreamsReadyToReset(Integer.MAX_VALUE);
+    }
+
+    /**
+     * Removes and returns at most {@code max} of the streams that are ready to be reset,
+     * transitioning them to the resetting state; the others stay ready for a later request.
+     *
+     * @param max the most streams to take, positive
+     * @return the streams taken
+     */
+    public List<StreamId> takeStreamsReadyToReset(int max) {
         var ready = new ArrayList<StreamId>();
         for (var entry : streams.entrySet()) {
+            if (ready.size() >= max) {
+                break;
+            }
             var stream = entry.getValue();
             if (stream.pauseState == PauseState.PAUSED) {
                 stream.pauseState = PauseState.RESETTING;

@@ -273,11 +273,17 @@ final class Association {
                                 now.plus(cap.compareTo(srtt) <= 0 ? cap : srtt)); // min
                     }
 
-                    if (tcb.currentResetRequest() instanceof ResetRequest.None
+                    // A request lists no more streams than fit in this packet, since it and its
+                    // retransmissions must not exceed the MTU; the streams left out wait for the
+                    // next request, as RFC 6525 allows only one outstanding at a time
+                    var maxStreams = TransmissionControlBlock.maxStreamsPerResetRequest(
+                            builder.bytesRemaining());
+                    if (maxStreams > 0
+                            && tcb.currentResetRequest() instanceof ResetRequest.None
                             && sendQueue.hasStreamsReadyToBeReset()) {
                         tcb.startSsnResetRequest(
                                 now,
-                                sendQueue.takeStreamsReadyToReset(),
+                                sendQueue.takeStreamsReadyToReset(maxStreams),
                                 builder);
                     }
                 }

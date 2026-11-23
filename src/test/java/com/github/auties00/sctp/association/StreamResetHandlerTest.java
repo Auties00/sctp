@@ -50,8 +50,10 @@ import static com.github.auties00.sctp.support.SocketTestHarness.toArray;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 class StreamResetHandlerTest {
@@ -1058,5 +1060,125 @@ class StreamResetHandlerTest {
 
     private static java.util.stream.Stream<Parameter> unsupportedRequestsAtTwenty() {
         return unsupportedRequests(20);
+    }
+
+    /**
+     * {@return the reset events of the queue, dropping every other event}
+     */
+    private static List<SocketEvent> drainResetOutcomes(Events events) {
+        var outcomes = new ArrayList<SocketEvent>();
+        SocketEvent event;
+        while ((event = events.nextEvent()) != null) {
+            if (event instanceof SocketEvent.StreamsResetFailed || event instanceof SocketEvent.StreamsResetPerformed) {
+                outcomes.add(event);
+            }
+        }
+        return outcomes;
+    }
+
+    /**
+     * Answers the current request "In progress" and lets its retry timer fire, {@code times} times.
+     */
+    private static List<SocketEvent> answerInProgress(TestObjects t, int reqSeqNbr, int times) {
+        var outcomes = new ArrayList<SocketEvent>();
+        var now = SocketTime.zero();
+        for (var answer = 0; answer < times; answer++) {
+            t.handler().handleReconfig(now, new ReConfigChunk(List.of(new ReconfigurationResponseParameter(
+                    reqSeqNbr, ReconfigurationResponseParameter.Result.IN_PROGRESS, Optional.empty()))));
+            outcomes.addAll(drainResetOutcomes(t.events()));
+            if (!(t.association().tcb().currentResetRequest() instanceof ResetRequest.Deferred)) {
+                break;
+            }
+            now = now.plus(t.association().tcb().rto().rto());
+            t.handler().handleReconfigTimeout(now);
+            outcomes.addAll(drainResetOutcomes(t.events()));
+        }
+        return outcomes;
+    }
+
+    @Test
+    void resetFailsWhenThePeerKeepsAnsweringInProgressWithNothingToWaitFor() throws Exception {
+        var t = createTestObjects(new TransmissionSequenceNumber(0), new TransmissionSequenceNumber(10));
+
+        // Nothing was ever sent, so the peer has every DATA chunk the request covers
+        t.handler().resetStreams(SocketTime.zero(), List.of(new StreamId(1)));
+        var req = expectSentResetRequest(t.events(), t.association().options);
+
+        var outcomes = answerInProgress(t, req.requestSeqNbr(), 50);
+        assertEquals(List.of(new SocketEvent.StreamsResetFailed(List.of(new StreamId(1)))), outcomes);
+        assertEquals(new ResetRequest.None(), t.association().tcb().currentResetRequest());
+
+        // The next reset gets a request of its own, with the next sequence number
+        t.handler().resetStreams(SocketTime.zero(), List.of(new StreamId(2)));
+        var next = expectSentResetRequest(t.events(), t.association().options);
+        assertEquals(List.of(new StreamId(2)), next.streams());
+        assertEquals(req.requestSeqNbr() + 1, next.requestSeqNbr());
+    }
+
+    @Test
+    void resetKeepsRetryingInProgressWhileTheDataItCoversIsUnacknowledged() throws Exception {
+        var t = createTestObjects(new TransmissionSequenceNumber(0), new TransmissionSequenceNumber(10));
+
+        t.association().sendQueue.add(SocketTime.zero(),
+                new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(bytes("data"))),
+                SendOptions.defaults());
+        t.association().sendBufferedPackets(SocketTime.zero());
+        t.handler().resetStreams(SocketTime.zero(), List.of(new StreamId(1)));
+        OutgoingSsnResetRequestParameter req = null;
+        SocketEvent event;
+        while (req == null && (event = t.events().nextEvent()) != null) {
+            if (event instanceof SocketEvent.SendPacket(var packetBytes)) {
+                for (var chunk : SctpPacket.fromBytes(packetBytes, t.association().options).chunks()) {
+                    if (chunk instanceof ReConfigChunk(var parameters)
+                            && parameters.getFirst() instanceof OutgoingSsnResetRequestParameter request) {
+                        req = request;
+                    }
+                }
+            }
+        }
+        assertNotNull(req, "expected a reset request");
+        assertEquals(new TransmissionSequenceNumber(0), req.senderLastAssignedTsn());
+
+        // The peer has not acknowledged TSN 0, so deferring is what RFC 6525 asks of it
+        assertEquals(List.of(), answerInProgress(t, req.requestSeqNbr(), 50));
+        assertInstanceOf(ResetRequest.Inflight.class, t.association().tcb().currentResetRequest());
+    }
+
+    @Test
+    void resetRequestListsNoMoreStreamsThanFitInAPacket() throws Exception {
+        var t = createTestObjects(new TransmissionSequenceNumber(0), new TransmissionSequenceNumber(10));
+        var options = t.association().options;
+
+        var requested = new ArrayList<StreamId>();
+        for (var id = 0; id < 2000; id++) {
+            requested.add(new StreamId(id));
+        }
+        t.handler().resetStreams(SocketTime.zero(), requested);
+
+        var reset = new ArrayList<StreamId>();
+        var requests = 0;
+        while (reset.size() < requested.size()) {
+            assertTrue(requests < requested.size(), "the reset made no progress");
+            byte[] packet = null;
+            SocketEvent event;
+            while (packet == null && (event = t.events().nextEvent()) != null) {
+                if (event instanceof SocketEvent.SendPacket(var bytes)) {
+                    packet = bytes;
+                }
+            }
+            assertNotNull(packet, "expected the next reset request");
+            assertTrue(packet.length <= options.mtu(),
+                    "a packet of " + packet.length + " bytes exceeds the MTU of " + options.mtu());
+            var req = (OutgoingSsnResetRequestParameter) ((ReConfigChunk) SctpPacket.fromBytes(packet, options)
+                    .chunks().getFirst()).parameters().getFirst();
+            requests++;
+            t.handler().handleReconfig(SocketTime.zero(), new ReConfigChunk(List.of(new ReconfigurationResponseParameter(
+                    req.requestSeqNbr(), ReconfigurationResponseParameter.Result.SUCCESS_PERFORMED,
+                    Optional.empty()))));
+            reset.addAll(req.streams());
+        }
+        assertTrue(requests > 1, "2000 streams cannot fit one request");
+        reset.sort(Comparator.comparingInt(StreamId::value));
+        assertEquals(requested, reset);
     }
 }

@@ -45,12 +45,16 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.SequencedCollection;
+import java.util.Set;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -183,6 +187,11 @@ public final class SctpSocket implements AutoCloseable {
     private final ReentrantLock writeLock;
 
     private final Map<Long, TrackedSend> trackedSends;
+    /**
+     * The blocked stream reset calls, each woken through its own condition when the last of its
+     * streams completes, so a packet that completes none of them wakes none of them; guarded by
+     * {@link #lock}.
+     */
     private final List<ResetWaiter> resetWaiters;
     private final long epochNanos;
     private final int streamingChunkSize;
@@ -1352,6 +1361,42 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
+     * Resets several outgoing streams (RFC 6525) and blocks until the peer answered for every one
+     * of them: as {@link Stream#reset()} on each stream, except that the streams travel in as few
+     * RE-CONFIG requests as fit in a packet, one blocked thread waits for all of them, and a
+     * denial fails only the streams of the denied request.
+     *
+     * <p>A reset the peer keeps answering "In progress" after it acknowledged every message sent
+     * before the request is failed, since RFC 6525 allows that answer only while such messages are
+     * missing; so the call returns once the peer answers, however it answers.
+     *
+     * @param streams the streams to reset; an empty collection returns at once
+     * @return the streams whose reset the peer denied or failed, in the order given; empty when
+     *         every reset was performed
+     * @throws ResetStreamsException       if the socket is not connected
+     *                                     ({@link ResetStreamsException.NotConnected}) or the peer
+     *                                     does not support stream resetting
+     *                                     ({@link ResetStreamsException.NotSupported})
+     * @throws AssociationAbortedException if the association is dead or dies while blocked
+     * @throws InterruptedException        if the calling thread is interrupted while blocked
+     * @throws NullPointerException        if {@code streams} or one of its elements is
+     *                                     {@code null}
+     * @see <a href="https://www.rfc-editor.org/rfc/rfc6525.html">RFC 6525: Stream Control
+     *      Transmission Protocol (SCTP) Stream Reconfiguration</a>
+     */
+    public Set<StreamId> resetStreams(Collection<StreamId> streams)
+            throws ResetStreamsException, AssociationAbortedException, InterruptedException {
+        var unique = new LinkedHashSet<StreamId>(Math.max(16, streams.size() * 2));
+        for (var stream : streams) {
+            unique.add(Objects.requireNonNull(stream, "streams cannot contain null"));
+        }
+        if (unique.isEmpty()) {
+            return Set.of();
+        }
+        return resetStreamsBlocking(unique);
+    }
+
+    /**
      * Receives the next message, blocking until one arrives.
      *
      * <p>The returned message's payload is a read-only buffer the socket never modifies or
@@ -1698,7 +1743,11 @@ public final class SctpSocket implements AutoCloseable {
         @Override
         public void reset()
                 throws ResetStreamsException, AssociationAbortedException, InterruptedException {
-            resetStreamBlocking(streamId);
+            var single = new LinkedHashSet<StreamId>();
+            single.add(streamId);
+            if (!resetStreamsBlocking(single).isEmpty()) {
+                throw new ResetStreamsException.Failed();
+            }
         }
 
         @Override
@@ -2070,32 +2119,42 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
-     * Resets one outgoing stream and blocks for the RE-CONFIG round-trip.
+     * Resets outgoing streams and blocks for the RE-CONFIG round-trips, waiting on a condition of
+     * its own that only the completion of its last stream, or the end of the association,
+     * signals.
      *
-     * @param streamId the stream to reset
-     * @throws ResetStreamsException       if the reset cannot be requested or the peer denied it
+     * @param streamIds the streams to reset, not empty; the set becomes the waiter's
+     * @return the streams whose reset failed, in the order given
+     * @throws ResetStreamsException       if the reset cannot be requested
      * @throws AssociationAbortedException if the association is dead or dies while blocked
      * @throws InterruptedException        if the calling thread is interrupted while blocked
      */
-    private void resetStreamBlocking(StreamId streamId)
+    private Set<StreamId> resetStreamsBlocking(LinkedHashSet<StreamId> streamIds)
             throws ResetStreamsException, AssociationAbortedException, InterruptedException {
-        var waiter = new ResetWaiter(streamId);
+        var waiter = new ResetWaiter(streamIds, lock.newCondition());
         var callbacks = new ArrayList<Runnable>();
         try {
             lock.lock();
             try {
                 throwIfDeadLocked();
                 advanceEngineClockLocked();
-                engine.resetStreams(List.of(streamId));
+                engine.resetStreams(waiter.requested);
                 resetWaiters.add(waiter);
                 dispatchLocked(callbacks);
-                while (waiter.success == null) {
+                while (!waiter.pending.isEmpty()) {
                     throwIfDeadLocked();
-                    changed.await();
+                    waiter.done.await();
                 }
-                if (!waiter.success) {
-                    throw new ResetStreamsException.Failed();
+                if (waiter.failed.isEmpty()) {
+                    return Set.of();
                 }
+                var failed = new LinkedHashSet<StreamId>();
+                for (var streamId : waiter.requested) {
+                    if (waiter.failed.contains(streamId)) {
+                        failed.add(streamId);
+                    }
+                }
+                return failed;
             } finally {
                 resetWaiters.remove(waiter);
                 lock.unlock();
@@ -2756,6 +2815,9 @@ public final class SctpSocket implements AutoCloseable {
      */
     private void signalEveryoneLocked() {
         changed.signalAll();
+        for (var waiter : resetWaiters) {
+            waiter.done.signal();
+        }
         messageReady.signalAll();
         writerWake.signalAll();
         timerWake.signalAll();
@@ -2782,7 +2844,8 @@ public final class SctpSocket implements AutoCloseable {
      * Writes the queued packets to the transport in FIFO order, without holding the socket lock,
      * so a blocking transport write never freezes the socket; concurrent flushers are serialized
      * by {@link #writeLock}, which preserves the queue order. A write failure while the
-     * association is alive kills the association.
+     * association is alive, whether the transport throws an {@link IOException} or an unchecked
+     * exception, kills the association.
      */
     private void flushWrites() {
         writeLock.lock();
@@ -2800,7 +2863,10 @@ public final class SctpSocket implements AutoCloseable {
                 }
                 try {
                     transport.write(packet);
-                } catch (IOException exception) {
+                } catch (IOException | RuntimeException exception) {
+                    // An unchecked failure, such as a transport refusing a packet too large for it,
+                    // kills the association like an I/O one: letting it end the writer instead
+                    // would leave an association that reports itself alive but never sends again
                     lock.lock();
                     try {
                         pendingWrites.clear();
@@ -2854,9 +2920,44 @@ public final class SctpSocket implements AutoCloseable {
      * @param success whether the reset was performed or failed
      */
     private void completeResetWaitersLocked(List<StreamId> streams, boolean success) {
+        if (resetWaiters.isEmpty() || streams.isEmpty()) {
+            return;
+        }
+        // Each waiter walks the smaller of its pending streams and the event's, so neither many
+        // single-stream waiters nor one large request costs a product of the two
+        Set<StreamId> completedSet = null;
         for (var waiter : resetWaiters) {
-            if (waiter.success == null && streams.contains(waiter.streamId)) {
-                waiter.success = success;
+            if (waiter.pending.isEmpty()) {
+                continue;
+            }
+            var completed = false;
+            if (waiter.pending.size() < streams.size()) {
+                if (completedSet == null) {
+                    completedSet = new HashSet<>(streams);
+                }
+                var iterator = waiter.pending.iterator();
+                while (iterator.hasNext()) {
+                    var streamId = iterator.next();
+                    if (completedSet.contains(streamId)) {
+                        iterator.remove();
+                        completed = true;
+                        if (!success) {
+                            waiter.failed.add(streamId);
+                        }
+                    }
+                }
+            } else {
+                for (var streamId : streams) {
+                    if (waiter.pending.remove(streamId)) {
+                        completed = true;
+                        if (!success) {
+                            waiter.failed.add(streamId);
+                        }
+                    }
+                }
+            }
+            if (completed && waiter.pending.isEmpty()) {
+                waiter.done.signal();
             }
         }
     }
@@ -2968,11 +3069,31 @@ public final class SctpSocket implements AutoCloseable {
      * A blocked stream reset call; guarded by the socket lock.
      */
     private static final class ResetWaiter {
-        final StreamId streamId;
-        Boolean success;
+        /**
+         * The streams the call asked to reset, in the order given.
+         */
+        final List<StreamId> requested;
 
-        ResetWaiter(StreamId streamId) {
-            this.streamId = streamId;
+        /**
+         * The streams still waiting for the peer's answer; the call returns once it is empty.
+         */
+        final Set<StreamId> pending;
+
+        /**
+         * The streams whose reset the peer denied or failed.
+         */
+        final Set<StreamId> failed;
+
+        /**
+         * Signalled when {@link #pending} empties or the association ends.
+         */
+        final Condition done;
+
+        ResetWaiter(LinkedHashSet<StreamId> streams, Condition done) {
+            this.requested = List.copyOf(streams);
+            this.pending = streams;
+            this.failed = new HashSet<>();
+            this.done = done;
         }
     }
 
