@@ -27,11 +27,14 @@ import com.github.auties00.sctp.sequence.StreamKey;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.github.auties00.sctp.packet.chunk.AbortChunk;
 import com.github.auties00.sctp.packet.chunk.Chunk;
@@ -457,6 +460,90 @@ class SctpPacketTest {
                 0x00, 0x00,
         };
         assertArrayEquals(bytes, b.build());
+    }
+
+    private static byte[] dataPacket(int size, int seed) {
+        var options = SctpOptions.defaults();
+        var builder = SctpPacket.builder(VERIFICATION_TAG, options.localPort(), options.remotePort(), 65535);
+        var user = new byte[size];
+        new Random(seed).nextBytes(user);
+        builder.add(new DataChunk(new TransmissionSequenceNumber(seed), new DataFragment(
+                StreamKey.ordered(new StreamId(1)),
+                new StreamSequenceNumber(0),
+                new MessageId(0),
+                new FragmentSequenceNumber(0),
+                new PayloadProtocolId(53),
+                user,
+                true,
+                true)));
+        builder.add(new SackChunk(new TransmissionSequenceNumber(seed), 1000, List.of(), List.of()));
+        return builder.build();
+    }
+
+    @Test
+    void parsePacketAtTheStartOfALargerOwnedBuffer() throws PacketParseException {
+        var exact = dataPacket(800, 3);
+        var buffer = Arrays.copyOf(exact, exact.length + 17);
+        Arrays.fill(buffer, exact.length, buffer.length, (byte) 0x5A);
+
+        var packet = SctpPacket.fromBytes(buffer, exact.length, SctpOptions.defaults(), true);
+
+        var expected = SctpPacket.fromBytes(exact, SctpOptions.defaults());
+        assertEquals(expected.commonHeader(), packet.commonHeader());
+        assertEquals(2, packet.chunks().size());
+        var data = assertInstanceOf(DataChunk.class, packet.chunks().get(0));
+        assertSame(buffer, data.data().payload(), "the user data of an owned packet is not copied");
+        assertArrayEquals(((DataChunk) expected.chunks().get(0)).data().payloadBytes(), data.data().payloadBytes());
+        assertInstanceOf(SackChunk.class, packet.chunks().get(1));
+        assertThrows(PacketParseException.class,
+                () -> SctpPacket.fromBytes(buffer, SctpOptions.defaults()),
+                "the bytes after the packet are not part of it");
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> SctpPacket.fromBytes(exact, exact.length + 1, SctpOptions.defaults(), false));
+    }
+
+    @Test
+    void parsePrefixFuzz() {
+        var random = new Random(41);
+        var options = SctpOptions.builder().disableChecksumVerification(true).build();
+        for (var round = 0; round < 20_000; round++) {
+            var exact = round % 2 == 0 ? dataPacket(random.nextInt(600), round) : new byte[random.nextInt(64)];
+            if (round % 2 != 0) {
+                random.nextBytes(exact);
+            } else if (random.nextBoolean()) {
+                exact[12 + random.nextInt(exact.length - 12)] ^= (byte) (1 << random.nextInt(8));
+            }
+            var length = random.nextInt(exact.length + 1);
+            var prefix = Arrays.copyOf(exact, length);
+            var padded = Arrays.copyOf(exact, exact.length + random.nextInt(32));
+            for (var index = exact.length; index < padded.length; index++) {
+                padded[index] = (byte) random.nextInt();
+            }
+            String whole;
+            try {
+                whole = describe(SctpPacket.fromBytes(prefix, options));
+            } catch (PacketParseException exception) {
+                whole = "fails";
+            }
+            String bounded;
+            try {
+                bounded = describe(SctpPacket.fromBytes(padded, length, options, round % 3 == 0));
+            } catch (PacketParseException exception) {
+                bounded = "fails";
+            }
+            assertEquals(whole, bounded, "round " + round);
+        }
+    }
+
+    private static String describe(SctpPacket packet) {
+        var text = new StringBuilder(packet.commonHeader().toString());
+        for (var chunk : packet.chunks()) {
+            text.append('|').append(chunk.getClass().getSimpleName());
+            if (chunk instanceof DataChunk data) {
+                text.append(Arrays.hashCode(data.data().payloadBytes()));
+            }
+        }
+        return text.toString();
     }
 
     @Test

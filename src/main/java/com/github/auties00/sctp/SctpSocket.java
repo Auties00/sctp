@@ -2512,7 +2512,7 @@ public final class SctpSocket implements AutoCloseable {
      */
     private void readLoop() {
         while (true) {
-            byte[] packet;
+            ByteBuffer packet;
             try {
                 packet = transport.read();
             } catch (IOException exception) {
@@ -2523,7 +2523,7 @@ public final class SctpSocket implements AutoCloseable {
                 onTransportFailure("transport reached end of stream");
                 return;
             }
-            if (packet.length == 0) {
+            if (packet.limit() == 0) {
                 // A zero-length datagram is legal on UDP but can never be an SCTP packet: drop
                 // it as non-SCTP noise instead of raising a parse error (and a warning log
                 // line) per datagram
@@ -2536,7 +2536,7 @@ public final class SctpSocket implements AutoCloseable {
                     return;
                 }
                 advanceEngineClockLocked();
-                engine.handleInput(packet, true);
+                engine.handleInput(packet.array(), packet.limit(), true);
                 dispatchLocked(callbacks);
             } finally {
                 lock.unlock();
@@ -2983,10 +2983,11 @@ public final class SctpSocket implements AutoCloseable {
         /**
          * Reads one datagram, blocking until one arrives.
          *
-         * @return the datagram's bytes, or {@code null} on an orderly end of stream
+         * @return the datagram, as a heap buffer whose bytes from index zero of its backing array
+         *         up to its limit are the datagram, or {@code null} on an orderly end of stream
          * @throws IOException if the transport fails or is closed
          */
-        byte[] read() throws IOException;
+        ByteBuffer read() throws IOException;
 
         /**
          * Writes one datagram.
@@ -3017,7 +3018,7 @@ public final class SctpSocket implements AutoCloseable {
         }
 
         @Override
-        public byte[] read() throws IOException {
+        public ByteBuffer read() throws IOException {
             while (true) {
                 var packet = new DatagramPacket(receiveBuffer, receiveBuffer.length);
                 try {
@@ -3028,7 +3029,7 @@ public final class SctpSocket implements AutoCloseable {
                     // handling, so keep reading instead of killing the association.
                     continue;
                 }
-                return Arrays.copyOfRange(receiveBuffer, 0, packet.getLength());
+                return ByteBuffer.wrap(Arrays.copyOfRange(receiveBuffer, 0, packet.getLength()));
             }
         }
 
@@ -3060,18 +3061,17 @@ public final class SctpSocket implements AutoCloseable {
         }
 
         @Override
-        public byte[] read() throws IOException {
+        public ByteBuffer read() throws IOException {
             var buffer = transport.receive();
             if (buffer == null) {
                 return null;
             }
-            if (buffer.hasArray() && buffer.arrayOffset() == 0 && buffer.position() == 0
-                    && buffer.limit() == buffer.array().length) {
-                return buffer.array();
+            if (buffer.hasArray() && buffer.arrayOffset() == 0 && buffer.position() == 0) {
+                return buffer;
             }
             var packet = new byte[buffer.remaining()];
             buffer.get(packet);
-            return packet;
+            return ByteBuffer.wrap(packet);
         }
 
         @Override
@@ -3098,13 +3098,13 @@ public final class SctpSocket implements AutoCloseable {
         }
 
         @Override
-        public byte[] read() throws IOException {
+        public ByteBuffer read() throws IOException {
             receiveBuffer.clear();
             var read = channel.read(receiveBuffer);
             if (read < 0) {
                 return null;
             }
-            return Arrays.copyOfRange(receiveBuffer.array(), 0, receiveBuffer.position());
+            return ByteBuffer.wrap(Arrays.copyOfRange(receiveBuffer.array(), 0, receiveBuffer.position()));
         }
 
         @Override

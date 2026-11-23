@@ -364,6 +364,56 @@ class SctpSocketHooksTest {
     }
 
     @Test
+    @DisplayName("packets handed over at the start of a larger array are parsed in place, whatever follows them")
+    void packetTransportKeepsPrefixBuffers() throws Exception {
+        var pipe = PipeEnd.pair();
+        var handedOver = new CopyOnWriteArrayList<byte[]>();
+        var trailing = new PacketTransport() {
+            @Override
+            public ByteBuffer receive() throws IOException {
+                var packet = pipe[0].receive();
+                if (packet == null) {
+                    return null;
+                }
+                var array = new byte[packet.remaining() + 17];
+                java.util.Arrays.fill(array, (byte) 0x5A);
+                packet.get(array, 0, packet.remaining());
+                handedOver.add(array);
+                return ByteBuffer.wrap(array, 0, array.length - 17);
+            }
+
+            @Override
+            public void send(ByteBuffer packet) throws IOException {
+                pipe[0].send(packet);
+            }
+
+            @Override
+            public void close() {
+                pipe[0].close();
+            }
+        };
+        var sockets = crossingPair(pipe, builder(trailing, "A"), builder(pipe[1], "Z"));
+        try {
+            for (var index = 0; index < 10; index++) {
+                var message = new byte[800];
+                java.util.Arrays.fill(message, (byte) index);
+                sockets[1].selectStream(STREAM).send(BINARY, ByteBuffer.wrap(message));
+                var received = sockets[0].receive(TIMEOUT).payload();
+                assertEquals(800, received.remaining());
+                assertEquals(index, received.get(received.position() + 799));
+                for (var array : handedOver) {
+                    java.util.Arrays.fill(array, 0, array.length - 17, (byte) 0x77);
+                }
+                assertEquals(0x77, received.get(received.position() + 799),
+                        "the message is a view of the handed-over array, not a copy of it");
+            }
+        } finally {
+            sockets[0].close();
+            sockets[1].close();
+        }
+    }
+
+    @Test
     @DisplayName("packets handed over at an offset or read-only are copied and still delivered")
     void packetTransportCopiesWhenNeeded() throws Exception {
         var pipe = PipeEnd.pair();

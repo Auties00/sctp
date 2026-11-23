@@ -428,15 +428,29 @@ public final class Socket implements AutoCloseable {
      *               afterwards, so the received user data may reference it without a copy
      */
     public void handleInput(byte[] packet, boolean owned) {
+        handleInput(packet, packet.length, owned);
+    }
+
+    /**
+     * To be called when an incoming SCTP packet is to be processed, from the first {@code length}
+     * bytes of {@code packet}; the bytes after them are not part of the packet.
+     *
+     * @param packet the buffer whose first {@code length} bytes are the received SCTP packet
+     * @param length the packet length, at most {@code packet.length}
+     * @param owned  whether the buffer is handed over: the caller never writes to or reuses it
+     *               afterwards, so the received user data may reference it without a copy
+     */
+    public void handleInput(byte[] packet, int length, boolean owned) {
         association.counters.packetReceived();
         var now = association.now();
         if (packetLogging) {
-            PacketLogging.logPacket(name, now, false, packet);
+            PacketLogging.logPacket(name, now, false, length == packet.length ? packet
+                    : java.util.Arrays.copyOf(packet, length));
         }
 
         SctpPacket parsed;
         try {
-            parsed = SctpPacket.fromBytes(packet, association.options, owned);
+            parsed = SctpPacket.fromBytes(packet, length, association.options, owned);
         } catch (PacketParseException exception) {
             association.events.add(new SocketEvent.Error(
                     ErrorKind.PARSE_FAILED,
@@ -450,7 +464,7 @@ public final class Socket implements AutoCloseable {
 
         if (PacketReceivedEvent.enabled()) {
             var event = new PacketReceivedEvent();
-            event.size = packet.length;
+            event.size = length;
             event.chunkCount = parsed.chunks().size();
             if (event.shouldCommit()) {
                 event.commit();

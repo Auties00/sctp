@@ -139,8 +139,28 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
      */
     public static SctpPacket fromBytes(byte[] data, SctpOptions options, boolean owned)
             throws PacketParseException {
-        if (!(data.length >= COMMON_HEADER_SIZE + CHUNK_TLV_SIZE
-                && data.length <= MAX_PACKET_SIZE)) {
+        return fromBytes(data, data.length, options, owned);
+    }
+
+    /**
+     * Parses a packet as {@link #fromBytes(byte[], SctpOptions, boolean)} does, from the first
+     * {@code length} bytes of {@code data}: whatever follows them is not part of the packet, so a
+     * buffer that holds a packet followed by other bytes (the content type and padding of a DTLS
+     * 1.3 record, say) is parsed without first copying the packet out of it.
+     *
+     * @param data    the buffer whose first {@code length} bytes are the packet
+     * @param length  the packet length, at most {@code data.length}
+     * @param options the socket options controlling checksum verification
+     * @param owned   whether {@code data} is handed over: nothing writes to or reuses it afterwards
+     * @return the parsed packet
+     * @throws PacketParseException as {@link #fromBytes(byte[], SctpOptions)} does
+     * @throws IndexOutOfBoundsException if {@code length} is negative or above {@code data.length}
+     */
+    public static SctpPacket fromBytes(byte[] data, int length, SctpOptions options, boolean owned)
+            throws PacketParseException {
+        java.util.Objects.checkFromIndexSize(0, length, data.length);
+        if (!(length >= COMMON_HEADER_SIZE + CHUNK_TLV_SIZE
+                && length <= MAX_PACKET_SIZE)) {
             throw new PacketParseException(PacketParseException.Kind.INVALID_PACKET_SIZE);
         }
 
@@ -166,7 +186,7 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
             var crc = new CRC32C();
             crc.update(data, 0, 8);
             crc.update(FOUR_ZEROES, 0, FOUR_ZEROES.length);
-            crc.update(data, COMMON_HEADER_SIZE, data.length - COMMON_HEADER_SIZE);
+            crc.update(data, COMMON_HEADER_SIZE, length - COMMON_HEADER_SIZE);
             var checksum = Integer.reverseBytes((int) crc.getValue());
             if (checksum != commonHeader.checksum()) {
                 throw new PacketParseException(PacketParseException.Kind.INVALID_CHECKSUM);
@@ -176,9 +196,9 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
         var chunks = new ArrayList<Chunk>(4);
         var offset = COMMON_HEADER_SIZE;
 
-        while (offset < data.length) {
+        while (offset < length) {
             try {
-                var result = RawChunk.fromBytes(data, offset, owned);
+                var result = RawChunk.fromBytes(data, offset, length, owned);
                 chunks.add(Chunk.parse(result.chunk()));
                 offset = result.nextOffset();
             } catch (ChunkParseException exception) {
