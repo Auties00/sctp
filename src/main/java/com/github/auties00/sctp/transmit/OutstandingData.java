@@ -263,9 +263,13 @@ final class OutstandingData {
     /**
      * Returns and clears the unsent messages to discard from the send queue.
      *
-     * @return the unsent messages to discard
+     * @return the unsent messages to discard, an unmodifiable empty list when there are none
      */
     List<MessageRef> takeUnsentMessagesToDiscard() {
+        if (unsentMessagesToDiscard.isEmpty()) {
+            // The common case, asked for every chunk a packet is filled with: nothing to hand over or replace
+            return List.of();
+        }
         var taken = unsentMessagesToDiscard;
         unsentMessagesToDiscard = new ArrayList<>();
         return taken;
@@ -274,6 +278,9 @@ final class OutstandingData {
     private List<SentChunk> extractChunksThatCanFit(SocketTime now, int maxSize,
                                                     TreeSet<TransmissionSequenceNumber> tsns) {
         var result = new ArrayList<SentChunk>();
+        if (tsns.isEmpty()) {
+            return result;
+        }
         for (var tsn : tsns) {
             var index = (int) (tsn.distanceTo(lastCumulativeTsnAck) - 1);
             var item = outstandingData.get(index);
@@ -338,11 +345,9 @@ final class OutstandingData {
      * @return the chunks to retransmit
      */
     List<SentChunk> drainChunksToRetransmit(SocketTime now, int maxSize) {
-        var tsns = toBeRetransmitted;
-        toBeRetransmitted = new TreeSet<>();
-        var chunks = extractChunksThatCanFit(now, maxSize, tsns);
-        toBeRetransmitted = tsns; // the leftovers become the new set
-        return chunks;
+        // The chunks taken are removed from the set itself, which keeps the leftovers: called for every packet
+        // filled, so it allocates nothing beyond the returned list, to which the caller appends new data
+        return extractChunksThatCanFit(now, maxSize, toBeRetransmitted);
     }
 
     /**
