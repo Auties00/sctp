@@ -104,17 +104,34 @@ public record RawChunk(int type, int flags, byte[] source, int valueOffset, int 
      */
     public static ParseResult fromBytes(byte[] bytes, int offset, boolean owned)
             throws ChunkParseException {
-        if (bytes.length - offset < Tlv.TLV_HEADER_SIZE) {
+        return fromBytes(bytes, offset, bytes.length, owned);
+    }
+
+    /**
+     * Reads a chunk as {@link #fromBytes(byte[], int, boolean)} does, from the bytes of
+     * {@code bytes} before {@code end}: whatever follows {@code end} is not part of the packet.
+     *
+     * @param bytes  the buffer to read from
+     * @param offset the position of the first byte of the chunk header
+     * @param end    the exclusive end of the packet in {@code bytes}
+     * @param owned  whether {@code bytes} is handed over, see {@link #owned()}
+     * @return the raw chunk and the offset of the first unconsumed byte, at most {@code end}
+     * @throws ChunkParseException as {@link #fromBytes(byte[], int)} does, measuring the available
+     *                             data up to {@code end}
+     */
+    public static ParseResult fromBytes(byte[] bytes, int offset, int end, boolean owned)
+            throws ChunkParseException {
+        if (end - offset < Tlv.TLV_HEADER_SIZE) {
             throw new ChunkParseException(ChunkParseException.Kind.INVALID_LENGTH);
         }
 
         var length = Wire.readU16(bytes, offset + 2);
-        if (length < Tlv.TLV_HEADER_SIZE || length > bytes.length - offset) {
+        if (length < Tlv.TLV_HEADER_SIZE || length > end - offset) {
             throw new ChunkParseException(ChunkParseException.Kind.INVALID_LENGTH);
         }
 
         var paddedLength = SctpMath.roundUpTo4(length);
-        var endOffset = offset + Math.min(paddedLength, bytes.length - offset);
+        var endOffset = offset + Math.min(paddedLength, end - offset);
 
         var chunk = new RawChunk(
                 bytes[offset] & 0xFF,

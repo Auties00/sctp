@@ -27,9 +27,10 @@ import java.nio.ByteBuffer;
  *
  * <p><strong>Ownership.</strong> A buffer returned by {@link #receive()} is handed over to the
  * socket, which may keep references into it for as long as it needs the data it carries; the
- * transport must neither modify nor reuse it afterwards. A heap buffer whose backing array is
- * exactly the datagram (position zero, limit equal to the array length, writable) is used as is;
- * any other buffer is copied once. A buffer passed to {@link #send(ByteBuffer)} is only valid
+ * transport must neither modify nor reuse it afterwards. A writable heap buffer whose datagram
+ * starts at index zero of its backing array (array offset and position zero) is used as is,
+ * whatever bytes follow its limit in the array, such as the content type and padding a DTLS 1.3
+ * record keeps after its plaintext; any other buffer is copied once. A buffer passed to {@link #send(ByteBuffer)} is only valid
  * during the call: the transport writes or copies its remaining bytes before returning.
  *
  * <p><strong>Threading.</strong> The socket calls {@link #receive()} from its reader thread and
