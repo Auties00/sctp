@@ -18,7 +18,9 @@ import com.github.auties00.sctp.Message;
 import com.github.auties00.sctp.PayloadProtocolId;
 import com.github.auties00.sctp.StreamId;
 import com.github.auties00.sctp.association.SendOptions;
+import jdk.jfr.Configuration;
 import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingFile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -27,12 +29,16 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 import static com.github.auties00.sctp.support.SocketTestHarness.connectSockets;
 import static com.github.auties00.sctp.support.SocketTestHarness.createSocket;
 import static com.github.auties00.sctp.support.SocketTestHarness.exchangePackets;
 import static com.github.auties00.sctp.support.SocketTestHarness.toArray;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -102,5 +108,66 @@ final class JfrInstrumentationTest {
                     () -> "expected at least one sctp.AssociationState event, recorded: "
                             + eventNames);
         }
+    }
+    /** The events that fire per packet, which a recording records only when it enables them. */
+    private static final Set<String> PER_PACKET_EVENTS =
+            Set.of("sctp.PacketSent", "sctp.PacketReceived", "sctp.RttMeasured");
+
+    @Test
+    void defaultSettingsRecordNoPerPacketEvents(@TempDir Path tempDir) throws Exception {
+        // The JDK's default settings do not list the sctp events, so each takes its annotations'
+        // defaults: an always-on production recording must not record every packet
+        try (var recording = new Recording(Configuration.getConfiguration("default"))) {
+            recording.start();
+            exchangeOneMessage();
+            recording.stop();
+            var events = dump(recording, tempDir.resolve("sctp-jfr-default.jfr"));
+            var names = new HashSet<String>();
+            events.forEach(event -> names.add(event.getEventType().getName()));
+            for (var perPacket : PER_PACKET_EVENTS) {
+                assertFalse(names.contains(perPacket),
+                        () -> perPacket + " was recorded under the default settings");
+            }
+            assertTrue(names.contains("sctp.AssociationState"),
+                    () -> "expected sctp.AssociationState under the default settings, recorded: "
+                            + names);
+        }
+    }
+
+    @Test
+    void enabledPerPacketEventsRecordNoStackTrace(@TempDir Path tempDir) throws Exception {
+        try (var recording = new Recording()) {
+            PER_PACKET_EVENTS.forEach(recording::enable);
+            recording.start();
+            exchangeOneMessage();
+            recording.stop();
+            var seen = new HashSet<String>();
+            for (var event : dump(recording, tempDir.resolve("sctp-jfr-enabled.jfr"))) {
+                var name = event.getEventType().getName();
+                if (PER_PACKET_EVENTS.contains(name)) {
+                    seen.add(name);
+                    assertNull(event.getStackTrace(), () -> name + " recorded a stack trace");
+                }
+            }
+            assertTrue(seen.containsAll(Set.of("sctp.PacketSent", "sctp.PacketReceived")),
+                    () -> "expected the enabled packet events, recorded: " + seen);
+        }
+    }
+
+    private static void exchangeOneMessage() throws Exception {
+        var payload = "hello, flight recorder".getBytes(StandardCharsets.UTF_8);
+        try (var socketA = createSocket("A"); var socketZ = createSocket("Z")) {
+            connectSockets(socketA, socketZ);
+            socketA.send(
+                    new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(payload)),
+                    SendOptions.defaults());
+            exchangePackets(socketA, socketZ);
+            assertTrue(socketZ.nextMessage().isPresent(), "the sent message should have been delivered");
+        }
+    }
+
+    private static List<RecordedEvent> dump(Recording recording, Path file) throws Exception {
+        recording.dump(file);
+        return RecordingFile.readAllEvents(file);
     }
 }

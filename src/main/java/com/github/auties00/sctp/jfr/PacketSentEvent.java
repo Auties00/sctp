@@ -17,9 +17,11 @@ package com.github.auties00.sctp.jfr;
 import jdk.jfr.Category;
 import jdk.jfr.DataAmount;
 import jdk.jfr.Description;
+import jdk.jfr.Enabled;
 import jdk.jfr.Event;
 import jdk.jfr.Label;
 import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
 
 /**
  * JFR event emitted when an SCTP packet is built for sending to the peer.
@@ -27,11 +29,18 @@ import jdk.jfr.Name;
  * <p>Emitters must guard with {@link #enabled()} and construct the event object only when it
  * returns true, so that the disabled cost on the packet path is a single static check and no
  * allocation.
+ *
+ * <p>The event fires for every packet, so it is disabled unless a recording enables it, and
+ * records no stack trace unless the recording asks for one: a recording that does not list it,
+ * such as one started with the JDK's {@code default} or {@code profile} settings, pays only the
+ * static check.
  */
 @Name("sctp.PacketSent")
 @Label("SCTP Packet Sent")
 @Description("An SCTP packet was built and handed to the transport")
 @Category("SCTP")
+@Enabled(false)
+@StackTrace(false)
 public final class PacketSentEvent extends Event {
     /**
      * A never-committed instance used only for the static {@link #enabled()} check: JFR keeps the
