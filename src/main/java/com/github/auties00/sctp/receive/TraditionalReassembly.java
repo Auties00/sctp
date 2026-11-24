@@ -183,9 +183,9 @@ final class TraditionalReassembly implements ReassemblyStrategy {
             }
             var key = new TraditionalKey(new StreamSequenceNumber(0), tsn);
             var queuedBytes = data.payloadLength();
-            var idx = intervals.add(key, data);
+            var added = intervals.add(key, data);
 
-            var interval = intervals.popIfComplete(idx);
+            var interval = intervals.popIfComplete(added);
             if (interval != null) {
                 var streamId = this.streamId;
                 var ppid = interval.ppid;

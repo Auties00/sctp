@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.TreeMap;
 
 /**
  * Keeps track of received DATA chunks and handles all logic for <em>when</em> to create SACKs and
@@ -104,11 +105,14 @@ public final class DataTracker {
     private TransmissionSequenceNumber lastCumulativeAckedTsn;
 
     /**
-     * Received TSNs that are not directly following {@code lastCumulativeAckedTsn}. Note that
-     * these are open ranges, with the {@code end} value not being included.
-     * (Package-private so that tests can inspect it.)
+     * Received TSNs that are not directly following {@code lastCumulativeAckedTsn}, as half-open
+     * ranges keyed by their start TSN. A sorted map rather than a sorted list: a peer may open tens
+     * of thousands of gaps within the accepted window, and inserting into or removing the head of a
+     * list of that size costs a shift of the whole list per chunk. Every live start lies within
+     * {@link #MAX_ACCEPTED_OUTSTANDING_FRAGMENTS} of the cumulative TSN, so the serial number order
+     * of the keys is a total order.
      */
-    final List<TsnRange> additionalTsnBlocks;
+    private final TreeMap<TransmissionSequenceNumber, TsnRange> additionalTsnBlocks;
 
     private List<TransmissionSequenceNumber> duplicates;
     private final BackoffTimer delayedAckTimer;
@@ -123,7 +127,7 @@ public final class DataTracker {
     public DataTracker(TransmissionSequenceNumber peerInitialTsn, SctpOptions options) {
         this.ackState = AckState.INITIAL;
         this.lastCumulativeAckedTsn = peerInitialTsn.minus(1);
-        this.additionalTsnBlocks = new ArrayList<>();
+        this.additionalTsnBlocks = new TreeMap<>();
         this.duplicates = new ArrayList<>();
         this.delayedAckTimer = new BackoffTimer(
                 options.delayedAckMaxTimeout(),
@@ -186,69 +190,53 @@ public final class DataTracker {
     }
 
     private boolean addAdditionalTsn(TransmissionSequenceNumber tsn) {
-        var idx = partitionPoint(additionalTsnBlocks, tsn);
-
-        // Check if it's a duplicate in the block before insertion point.
-        if (idx > 0 && contains(additionalTsnBlocks.get(idx - 1), tsn)) {
+        // The block starting at or before the TSN, and the one starting after it.
+        var prev = additionalTsnBlocks.floorEntry(tsn);
+        if (prev != null && tsn.compareTo(prev.getValue().end()) < 0) {
+            // Duplicate: already inside the previous block.
             return false;
         }
 
         var nextTsn = tsn.plus(1);
-        var extendPrev = idx > 0 && additionalTsnBlocks.get(idx - 1).end().equals(tsn);
-        var extendNext = idx < additionalTsnBlocks.size()
-                && additionalTsnBlocks.get(idx).start().equals(nextTsn);
+        var next = additionalTsnBlocks.get(nextTsn);
+        var extendPrev = prev != null && prev.getValue().end().equals(tsn);
 
-        if (extendPrev && extendNext) {
+        if (extendPrev && next != null) {
             // Merge with previous and next block.
-            var nextEnd = additionalTsnBlocks.get(idx).end();
-            additionalTsnBlocks.set(idx - 1, new TsnRange(additionalTsnBlocks.get(idx - 1).start(), nextEnd));
-            additionalTsnBlocks.remove(idx);
+            additionalTsnBlocks.remove(nextTsn);
+            additionalTsnBlocks.put(prev.getKey(), new TsnRange(prev.getKey(), next.end()));
         } else if (extendPrev) {
             // Extend previous block.
-            additionalTsnBlocks.set(idx - 1, new TsnRange(additionalTsnBlocks.get(idx - 1).start(), nextTsn));
-        } else if (extendNext) {
+            additionalTsnBlocks.put(prev.getKey(), new TsnRange(prev.getKey(), nextTsn));
+        } else if (next != null) {
             // Extend next block.
-            additionalTsnBlocks.set(idx, new TsnRange(tsn, additionalTsnBlocks.get(idx).end()));
+            additionalTsnBlocks.remove(nextTsn);
+            additionalTsnBlocks.put(tsn, new TsnRange(tsn, next.end()));
         } else {
             // Insert new block.
-            additionalTsnBlocks.add(idx, new TsnRange(tsn, nextTsn));
+            additionalTsnBlocks.put(tsn, new TsnRange(tsn, nextTsn));
         }
         return true;
     }
 
     /**
-     * Returns whether the half-open range contains the provided TSN.
+     * Moves the cumulative TSN over the first gap block if that block starts right after it.
      */
-    private static boolean contains(TsnRange range, TransmissionSequenceNumber tsn) {
-        return range.start().compareTo(tsn) <= 0 && tsn.compareTo(range.end()) < 0;
+    private void absorbFirstBlock() {
+        var first = additionalTsnBlocks.firstEntry();
+        if (first != null && first.getKey().equals(lastCumulativeAckedTsn.plus(1))) {
+            lastCumulativeAckedTsn = first.getValue().end().minus(1);
+            additionalTsnBlocks.pollFirstEntry();
+        }
     }
 
     /**
-     * Returns the index of the first block whose start does not precede or equal {@code tsn} (in
-     * serial number order): the partition point of the list. The list is assumed to be
-     * partitioned: all blocks starting at or before {@code tsn} precede all blocks starting after
-     * it. The TSN is passed explicitly so the probing needs no capturing predicate.
+     * Returns the gap blocks in TSN order. Package-private so that tests can inspect them.
      *
-     * <p>This is deliberately NOT {@code Collections.binarySearch}: the comparison is serial
-     * number order, which is formally non-transitive, so the exact probing shape is preserved
-     * instead of delegating to a comparator-based search.
-     *
-     * @param blocks the partitioned list to search
-     * @param tsn    the TSN partitioning the list
-     * @return the first index whose block starts after {@code tsn}
+     * @return a snapshot of the received TSN ranges not following the cumulative TSN
      */
-    private static int partitionPoint(List<TsnRange> blocks, TransmissionSequenceNumber tsn) {
-        var low = 0;
-        var high = blocks.size();
-        while (low < high) {
-            var mid = (low + high) >>> 1;
-            if (blocks.get(mid).start().compareTo(tsn) <= 0) {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        return low;
+    List<TsnRange> additionalTsnBlocks() {
+        return List.copyOf(additionalTsnBlocks.values());
     }
 
     /**
@@ -277,11 +265,7 @@ public final class DataTracker {
         } else if (tsn.equals(nextTsn)) {
             lastCumulativeAckedTsn = tsn;
             // The cumulative acked tsn may be moved even further, if a gap was filled.
-            if (!additionalTsnBlocks.isEmpty()
-                    && additionalTsnBlocks.get(0).start().equals(tsn.plus(1))) {
-                lastCumulativeAckedTsn = additionalTsnBlocks.get(0).end().minus(1);
-                additionalTsnBlocks.remove(0);
-            }
+            absorbFirstBlock();
         } else {
             var inserted = addAdditionalTsn(tsn);
             if (!inserted) {
@@ -373,22 +357,21 @@ public final class DataTracker {
         //
         // If there have been prior gaps that are now overlapping with the new value, remove them.
         lastCumulativeAckedTsn = newCumulativeTsn;
-        var iterator = additionalTsnBlocks.listIterator();
-        while (iterator.hasNext()) {
-            var block = iterator.next();
-            if (block.end().compareTo(newCumulativeTsn) <= 0) {
-                iterator.remove();
-            } else if (block.start().compareTo(newCumulativeTsn) <= 0) {
-                iterator.set(new TsnRange(newCumulativeTsn.plus(1), block.end()));
+        while (!additionalTsnBlocks.isEmpty()) {
+            var block = additionalTsnBlocks.firstEntry().getValue();
+            if (block.start().compareTo(newCumulativeTsn) > 0) {
+                break;
+            }
+            additionalTsnBlocks.pollFirstEntry();
+            if (block.end().compareTo(newCumulativeTsn) > 0) {
+                var trimmedStart = newCumulativeTsn.plus(1);
+                additionalTsnBlocks.put(trimmedStart, new TsnRange(trimmedStart, block.end()));
+                break;
             }
         }
 
         // See if the `last_cumulative_acked_tsn` can be moved even further.
-        if (!additionalTsnBlocks.isEmpty()
-                && additionalTsnBlocks.get(0).start().equals(newCumulativeTsn.plus(1))) {
-            lastCumulativeAckedTsn = additionalTsnBlocks.get(0).end().minus(1);
-            additionalTsnBlocks.remove(0);
-        }
+        absorbFirstBlock();
 
         // From <https://datatracker.ietf.org/doc/html/rfc3758#section-3.6>:
         //
@@ -420,9 +403,11 @@ public final class DataTracker {
         var cumulativeTsnAck = lastCumulativeAckedTsn;
 
         var gapAckBlocks = new ArrayList<GapAckBlock>();
-        var count = Math.min(additionalTsnBlocks.size(), MAX_GAP_ACK_BLOCKS_REPORTED);
-        for (var index = 0; index < count; index++) {
-            var block = additionalTsnBlocks.get(index);
+        var count = 0;
+        for (var block : additionalTsnBlocks.values()) {
+            if (count++ == MAX_GAP_ACK_BLOCKS_REPORTED) {
+                break;
+            }
             var start = block.start().distanceTo(cumulativeTsnAck);
             var end = block.end().distanceTo(cumulativeTsnAck) - 1;
             if (start > 0xFFFFL || end > 0xFFFFL) {

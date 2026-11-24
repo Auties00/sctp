@@ -901,7 +901,7 @@ class DataTrackerTest {
         observe(d, now, 14);
         assertEquals(
                 List.of(new DataTracker.TsnRange(new TransmissionSequenceNumber(12), new TransmissionSequenceNumber(17))),
-                d.additionalTsnBlocks);
+                d.additionalTsnBlocks());
 
         // Now receive 11, which should advance the cumulative ack over all blocks.
         observe(d, now, 11);
@@ -924,24 +924,24 @@ class DataTrackerTest {
                 List.of(
                         new DataTracker.TsnRange(new TransmissionSequenceNumber(13), new TransmissionSequenceNumber(14)),
                         new DataTracker.TsnRange(new TransmissionSequenceNumber(15), new TransmissionSequenceNumber(16))),
-                d.additionalTsnBlocks);
+                d.additionalTsnBlocks());
 
         // Fill the gap between them with 14.
         observe(d, now, 14);
         assertEquals(
                 List.of(new DataTracker.TsnRange(new TransmissionSequenceNumber(13), new TransmissionSequenceNumber(16))),
-                d.additionalTsnBlocks);
+                d.additionalTsnBlocks());
 
         // Add 12, which expands the first block to the left.
         observe(d, now, 12);
         assertEquals(
                 List.of(new DataTracker.TsnRange(new TransmissionSequenceNumber(12), new TransmissionSequenceNumber(16))),
-                d.additionalTsnBlocks);
+                d.additionalTsnBlocks());
 
         // Now receive 11, which should advance the cumulative ack over all blocks.
         observe(d, now, 11);
         assertEquals(new TransmissionSequenceNumber(15), d.lastCumulativeAckedTsn());
-        assertEquals(List.of(), d.additionalTsnBlocks);
+        assertEquals(List.of(), d.additionalTsnBlocks());
 
         var sack = d.createSelectiveAck(A_RWND);
         assertEquals(new TransmissionSequenceNumber(15), sack.cumulativeTsnAck());

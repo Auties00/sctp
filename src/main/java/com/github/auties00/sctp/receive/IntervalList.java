@@ -16,21 +16,26 @@ package com.github.auties00.sctp.receive;
 
 import com.github.auties00.sctp.packet.DataFragment;
 
-import java.util.ArrayList;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.function.Predicate;
 
 /**
  * A list of non-overlapping, non-adjacent sorted intervals of received chunks.
  *
+ * <p>The intervals are kept in a map keyed by their start, so adding a chunk anywhere and taking
+ * the first interval cost logarithmic time: a peer may leave tens of thousands of incomplete
+ * intervals within the accepted TSN window, and a sorted list would shift all of them on every
+ * insertion and every removal of its head. The keys compare in serial number order, which is a
+ * total order while the live keys stay within half of the sequence space.
+ *
  * @param <K> the key type defining ordering and adjacency of fragments
  */
 final class IntervalList<K extends ReassemblyKey<K>> {
     /**
-     * The intervals, kept sorted by {@link Interval#start}. Package-private so that tests can
-     * inspect it.
+     * The intervals, keyed by {@link Interval#start}.
      */
-    final ArrayList<Interval<K>> intervals = new ArrayList<>();
+    private final TreeMap<K, Interval<K>> intervals = new TreeMap<>();
 
     /**
      * Returns whether this list contains no intervals.
@@ -42,6 +47,15 @@ final class IntervalList<K extends ReassemblyKey<K>> {
     }
 
     /**
+     * Returns the intervals in order. Package-private so that tests can inspect them.
+     *
+     * @return a snapshot of the intervals, sorted by start
+     */
+    List<Interval<K>> intervals() {
+        return List.copyOf(intervals.values());
+    }
+
+    /**
      * Adds a new chunk to the list, merging it with existing intervals if possible.
      *
      * <p>This method expects that the data is deduplicated and sanity checked by the caller, e.g.
@@ -49,44 +63,33 @@ final class IntervalList<K extends ReassemblyKey<K>> {
      *
      * @param key  the key of the added chunk
      * @param data the added chunk
-     * @return the index of the interval containing the added chunk
+     * @return the interval containing the added chunk
      */
-    int add(K key, DataFragment data) {
-        // Find the insertion point or the interval that starts after this chunk.
-        var idx = partitionPoint(intervals, key);
+    Interval<K> add(K key, DataFragment data) {
+        // The interval immediately to the left (predecessor) and to the right (successor).
+        var leftEntry = intervals.lowerEntry(key);
+        var rightEntry = intervals.ceilingEntry(key);
+        var left = leftEntry == null ? null : leftEntry.getValue();
+        var right = rightEntry == null ? null : rightEntry.getValue();
 
-        // Check if we can extend the interval immediately to the left (predecessor).
-        var extendLeft = false;
-        if (idx > 0) {
-            var left = intervals.get(idx - 1);
-            extendLeft = left.end.next().equals(key) && !left.hasEnd && !data.isBeginning();
-        }
-
-        // Check if we can extend the interval immediately to the right (successor).
-        var extendRight = false;
-        if (idx < intervals.size()) {
-            var right = intervals.get(idx);
-            extendRight = key.next().equals(right.start) && !right.hasBeginning && !data.isEnd();
-        }
+        var extendLeft = left != null && left.end.next().equals(key) && !left.hasEnd && !data.isBeginning();
+        var extendRight = right != null && key.next().equals(right.start) && !right.hasBeginning && !data.isEnd();
 
         if (extendLeft && extendRight) {
             // "Bridge the gap": merge left, new chunk, and right into a single interval.
-            var right = intervals.remove(idx);
-            var left = intervals.get(idx - 1);
-
+            intervals.remove(right.start);
             left.end = right.end;
             left.hasEnd = right.hasEnd;
             left.payload.addLast(data);
             left.payload.addAll(right.payload);
-            return idx - 1;
+            return left;
         } else if (extendLeft) {
-            var left = intervals.get(idx - 1);
             left.end = key;
             left.hasEnd = data.isEnd();
             left.payload.addLast(data);
-            return idx - 1;
+            return left;
         } else if (extendRight) {
-            var right = intervals.get(idx);
+            intervals.remove(right.start);
             right.start = key;
             right.hasBeginning = data.isBeginning();
 
@@ -95,27 +98,25 @@ final class IntervalList<K extends ReassemblyKey<K>> {
                 right.ppid = data.ppid();
             }
             right.payload.addFirst(data);
-            return idx;
+            intervals.put(key, right);
+            return right;
         } else {
             // No merge possible, insert new isolated interval.
-            intervals.add(idx,
-                    new Interval<>(key, key, data.isBeginning(), data.isEnd(), data.ppid(), data));
-            return idx;
+            var interval = new Interval<>(key, key, data.isBeginning(), data.isEnd(), data.ppid(), data);
+            intervals.put(key, interval);
+            return interval;
         }
     }
 
     /**
-     * Checks if the interval at {@code idx} is a fully assembled message, which removes and
-     * returns it.
+     * Removes and returns the provided interval if it is a fully assembled message.
      *
-     * @param idx the index of the interval to check
+     * @param interval an interval of this list, as returned by {@link #add(ReassemblyKey, DataFragment)}
      * @return the removed interval, or {@code null} if it is not fully assembled
      */
-    Interval<K> popIfComplete(int idx) {
-        if (idx < intervals.size()
-                && intervals.get(idx).hasBeginning
-                && intervals.get(idx).hasEnd) {
-            return intervals.remove(idx);
+    Interval<K> popIfComplete(Interval<K> interval) {
+        if (interval.hasBeginning && interval.hasEnd && intervals.remove(interval.start, interval)) {
+            return interval;
         } else {
             return null;
         }
@@ -130,13 +131,15 @@ final class IntervalList<K extends ReassemblyKey<K>> {
      *         not fully assembled or the predicate is not satisfied
      */
     Interval<K> popFrontIfCompleteAnd(Predicate<Interval<K>> predicate) {
-        if (intervals.isEmpty()) {
+        var first = intervals.firstEntry();
+        if (first == null) {
             return null;
         }
-        var interval = intervals.getFirst();
+        var interval = first.getValue();
 
         if (interval.hasBeginning && interval.hasEnd && predicate.test(interval)) {
-            return intervals.remove(0);
+            intervals.pollFirstEntry();
+            return interval;
         } else {
             return null;
         }
@@ -150,7 +153,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
      */
     int retain(Predicate<Interval<K>> predicate) {
         var bytesRemoved = 0;
-        var iterator = intervals.iterator();
+        var iterator = intervals.values().iterator();
         while (iterator.hasNext()) {
             var interval = iterator.next();
             if (!predicate.test(interval)) {
@@ -161,35 +164,5 @@ final class IntervalList<K extends ReassemblyKey<K>> {
             }
         }
         return bytesRemoved;
-    }
-
-    /**
-     * Returns the index of the first interval whose start does not precede {@code key}: the
-     * partition point of the list. The list is assumed to be partitioned: all intervals starting
-     * before {@code key} precede all intervals that do not. Returns the list size if every
-     * interval starts before {@code key}. The key is passed explicitly so the probing needs no
-     * capturing predicate.
-     *
-     * <p>This is deliberately NOT {@code Collections.binarySearch}: the keys compare in serial
-     * number order, which is formally non-transitive, so the exact probing shape is preserved
-     * instead of delegating to a comparator-based search.
-     *
-     * @param list the partitioned list to search
-     * @param key  the key partitioning the list
-     * @param <K>  the reassembly key type
-     * @return the first index whose interval does not start before {@code key}
-     */
-    private static <K extends ReassemblyKey<K>> int partitionPoint(List<Interval<K>> list, K key) {
-        var low = 0;
-        var high = list.size();
-        while (low < high) {
-            var mid = (low + high) >>> 1;
-            if (list.get(mid).start.compareTo(key) < 0) {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        return low;
     }
 }

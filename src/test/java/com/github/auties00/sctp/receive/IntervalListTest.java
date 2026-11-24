@@ -29,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IntervalListTest {
@@ -60,23 +61,23 @@ class IntervalListTest {
 
         // Add [3]
         var idx = list.add(new TestKey(new TransmissionSequenceNumber(3)), seq.ordered(bytes("p0"), "BE"));
-        assertEquals(0, idx);
-        assertEquals(1, list.intervals.size());
+        assertSame(list.intervals().get(0), idx);
+        assertEquals(1, list.intervals().size());
 
         // Add [5] -> should be index 1
         idx = list.add(new TestKey(new TransmissionSequenceNumber(5)), seq.ordered(bytes("p1"), "BE"));
-        assertEquals(1, idx);
-        assertEquals(2, list.intervals.size());
+        assertSame(list.intervals().get(1), idx);
+        assertEquals(2, list.intervals().size());
 
         // Add [1] -> should be index 0
         idx = list.add(new TestKey(new TransmissionSequenceNumber(1)), seq.ordered(bytes("p2"), "BE"));
-        assertEquals(0, idx);
-        assertEquals(3, list.intervals.size());
+        assertSame(list.intervals().get(0), idx);
+        assertEquals(3, list.intervals().size());
 
         // Verify content
-        assertEquals(new TestKey(new TransmissionSequenceNumber(1)), list.intervals.get(0).start);
-        assertEquals(new TestKey(new TransmissionSequenceNumber(3)), list.intervals.get(1).start);
-        assertEquals(new TestKey(new TransmissionSequenceNumber(5)), list.intervals.get(2).start);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(1)), list.intervals().get(0).start);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(3)), list.intervals().get(1).start);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(5)), list.intervals().get(2).start);
     }
 
     @Test
@@ -91,11 +92,11 @@ class IntervalListTest {
         var idx = list.add(new TestKey(new TransmissionSequenceNumber(11)), seq.ordered(bytes("p1"), ""));
 
         // Should still be index 0, one interval
-        assertEquals(0, idx);
-        assertEquals(1, list.intervals.size());
-        assertEquals(new TestKey(new TransmissionSequenceNumber(10)), list.intervals.get(0).start);
-        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals.get(0).end);
-        assertEquals(2, list.intervals.get(0).payload.size());
+        assertSame(list.intervals().get(0), idx);
+        assertEquals(1, list.intervals().size());
+        assertEquals(new TestKey(new TransmissionSequenceNumber(10)), list.intervals().get(0).start);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals().get(0).end);
+        assertEquals(2, list.intervals().get(0).payload.size());
     }
 
     @Test
@@ -109,15 +110,15 @@ class IntervalListTest {
         // Add [10] (Begin) -> merges with [11]
         var idx = list.add(new TestKey(new TransmissionSequenceNumber(10)), seq.ordered(bytes("p0"), "B"));
 
-        assertEquals(0, idx);
-        assertEquals(1, list.intervals.size());
-        assertEquals(new TestKey(new TransmissionSequenceNumber(10)), list.intervals.get(0).start);
-        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals.get(0).end);
+        assertSame(list.intervals().get(0), idx);
+        assertEquals(1, list.intervals().size());
+        assertEquals(new TestKey(new TransmissionSequenceNumber(10)), list.intervals().get(0).start);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals().get(0).end);
         // Verify payload order
         assertArrayEquals(new byte[][]{bytes("p0"), bytes("p1")},
-                payloads(list.intervals.get(0)));
+                payloads(list.intervals().get(0)));
         // Verify PPID inherited from Begin chunk
-        assertEquals(new PayloadProtocolId(53), list.intervals.get(0).ppid);
+        assertEquals(new PayloadProtocolId(53), list.intervals().get(0).ppid);
     }
 
     @Test
@@ -127,24 +128,24 @@ class IntervalListTest {
 
         // [11] (End)
         var idx = list.add(new TestKey(new TransmissionSequenceNumber(11)), seq.unordered(bytes("p1"), "E"));
-        assertEquals(0, idx);
+        assertSame(list.intervals().get(0), idx);
 
         // Add [12] (Begin) -> will not merge with [11], as they are from different messages.
         idx = list.add(new TestKey(new TransmissionSequenceNumber(12)), seq.unordered(bytes("p2"), "B"));
-        assertEquals(1, idx);
+        assertSame(list.intervals().get(1), idx);
 
-        assertEquals(2, list.intervals.size());
-        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals.get(0).start);
-        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals.get(0).end);
-        assertArrayEquals(new byte[][]{bytes("p1")}, payloads(list.intervals.get(0)));
-        assertFalse(list.intervals.get(0).hasBeginning);
-        assertTrue(list.intervals.get(0).hasEnd);
+        assertEquals(2, list.intervals().size());
+        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals().get(0).start);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(11)), list.intervals().get(0).end);
+        assertArrayEquals(new byte[][]{bytes("p1")}, payloads(list.intervals().get(0)));
+        assertFalse(list.intervals().get(0).hasBeginning);
+        assertTrue(list.intervals().get(0).hasEnd);
 
-        assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals.get(1).start);
-        assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals.get(1).end);
-        assertArrayEquals(new byte[][]{bytes("p2")}, payloads(list.intervals.get(1)));
-        assertTrue(list.intervals.get(1).hasBeginning);
-        assertFalse(list.intervals.get(1).hasEnd);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals().get(1).start);
+        assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals().get(1).end);
+        assertArrayEquals(new byte[][]{bytes("p2")}, payloads(list.intervals().get(1)));
+        assertTrue(list.intervals().get(1).hasBeginning);
+        assertFalse(list.intervals().get(1).hasEnd);
     }
 
     @Test
@@ -156,14 +157,14 @@ class IntervalListTest {
         list.add(new TestKey(new TransmissionSequenceNumber(10)), seq.ordered(bytes("p0"), "B"));
         // [12] (End)
         list.add(new TestKey(new TransmissionSequenceNumber(12)), seq.ordered(bytes("p2"), "E"));
-        assertEquals(2, list.intervals.size());
+        assertEquals(2, list.intervals().size());
 
         // Add [11] (Middle) -> merges both [10] and [12]
         var idx = list.add(new TestKey(new TransmissionSequenceNumber(11)), seq.ordered(bytes("p1"), ""));
 
-        assertEquals(0, idx);
-        assertEquals(1, list.intervals.size());
-        var interval = list.intervals.get(0);
+        assertSame(list.intervals().get(0), idx);
+        assertEquals(1, list.intervals().size());
+        var interval = list.intervals().get(0);
         assertEquals(new TestKey(new TransmissionSequenceNumber(10)), interval.start);
         assertEquals(new TestKey(new TransmissionSequenceNumber(12)), interval.end);
         assertTrue(interval.hasBeginning);
@@ -183,9 +184,9 @@ class IntervalListTest {
         // Add [0] (End) -> should merge because u32::MAX + 1 == 0 (wrapped)
         var idx = list.add(new TestKey(new TransmissionSequenceNumber(0)), seq.ordered(bytes("p1"), "E"));
 
-        assertEquals(0, idx);
-        assertEquals(1, list.intervals.size());
-        var interval = list.intervals.get(0);
+        assertSame(list.intervals().get(0), idx);
+        assertEquals(1, list.intervals().size());
+        var interval = list.intervals().get(0);
         assertEquals(new TestKey(new TransmissionSequenceNumber(0xFFFFFFFF)), interval.start);
         assertEquals(new TestKey(new TransmissionSequenceNumber(0)), interval.end);
         assertTrue(interval.hasEnd);
@@ -204,18 +205,18 @@ class IntervalListTest {
         // [12] Incomplete
         list.add(new TestKey(new TransmissionSequenceNumber(12)), seq.ordered(bytes("p1"), "B"));
 
-        assertEquals(2, list.intervals.size());
+        assertEquals(2, list.intervals().size());
 
         // Try pop incomplete
-        assertNull(list.popIfComplete(1));
-        assertEquals(2, list.intervals.size());
+        assertNull(list.popIfComplete(list.intervals().get(1)));
+        assertEquals(2, list.intervals().size());
 
         // Pop complete
-        var popped = list.popIfComplete(0);
+        var popped = list.popIfComplete(list.intervals().get(0));
         assertNotNull(popped, "Should pop");
         assertEquals(new TestKey(new TransmissionSequenceNumber(10)), popped.start);
-        assertEquals(1, list.intervals.size());
-        assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals.get(0).start);
+        assertEquals(1, list.intervals().size());
+        assertEquals(new TestKey(new TransmissionSequenceNumber(12)), list.intervals().get(0).start);
     }
 
     @Test
@@ -231,8 +232,8 @@ class IntervalListTest {
         var removedBytes =
                 list.retain(interval -> interval.start.compareTo(new TestKey(new TransmissionSequenceNumber(15))) <= 0);
 
-        assertEquals(1, list.intervals.size());
-        assertEquals(new TestKey(new TransmissionSequenceNumber(10)), list.intervals.get(0).start);
+        assertEquals(1, list.intervals().size());
+        assertEquals(new TestKey(new TransmissionSequenceNumber(10)), list.intervals().get(0).start);
         assertEquals(4, removedBytes);
     }
 }

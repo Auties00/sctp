@@ -287,9 +287,9 @@ final class InterleavedReassembly implements ReassemblyStrategy {
 
             var key = new InterleavedKey(data.mid(), data.fsn());
             var queuedBytes = data.payloadLength();
-            var idx = intervals.add(key, data);
+            var added = intervals.add(key, data);
 
-            var interval = intervals.popIfComplete(idx);
+            var interval = intervals.popIfComplete(added);
             if (interval != null) {
                 var ppid = interval.ppid;
                 var payload = interval.collectPayload();
