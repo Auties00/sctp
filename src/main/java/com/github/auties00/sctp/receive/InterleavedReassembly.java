@@ -47,6 +47,27 @@ final class InterleavedReassembly implements ReassemblyStrategy {
      */
     private final LinkedHashMap<StreamId, UnorderedStream> unordered = new LinkedHashMap<>();
 
+    /**
+     * The largest message, in bytes, a stream reassembles.
+     */
+    private final int maxMessageSize;
+
+    /**
+     * Creates empty reassembly streams accepting messages of any size.
+     */
+    InterleavedReassembly() {
+        this(Integer.MAX_VALUE);
+    }
+
+    /**
+     * Creates empty reassembly streams.
+     *
+     * @param maxMessageSize the largest message, in bytes, a stream reassembles
+     */
+    InterleavedReassembly(int maxMessageSize) {
+        this.maxMessageSize = maxMessageSize;
+    }
+
     @Override
     public int add(TransmissionSequenceNumber tsn, DataFragment data, Consumer<Message> onReassembled) {
         if (data.streamKey().isOrdered()) {
@@ -188,14 +209,14 @@ final class InterleavedReassembly implements ReassemblyStrategy {
      * The state of the ordered half of an incoming stream, whose messages must be delivered in
      * MID order.
      */
-    private static final class OrderedStream {
+    private final class OrderedStream {
         private final StreamId streamId;
         private final IntervalList<InterleavedKey> intervals;
         private MessageId nextMid;
 
         private OrderedStream(StreamId streamId, MessageId nextMid) {
             this.streamId = streamId;
-            this.intervals = new IntervalList<>();
+            this.intervals = new IntervalList<>(maxMessageSize);
             this.nextMid = nextMid;
         }
 
@@ -260,13 +281,13 @@ final class InterleavedReassembly implements ReassemblyStrategy {
      * The state of the unordered half of an incoming stream, whose messages are delivered as soon
      * as they are complete.
      */
-    private static final class UnorderedStream {
+    private final class UnorderedStream {
         private final StreamId streamId;
         private final IntervalList<InterleavedKey> intervals;
 
         private UnorderedStream(StreamId streamId) {
             this.streamId = streamId;
-            this.intervals = new IntervalList<>();
+            this.intervals = new IntervalList<>(maxMessageSize);
         }
 
         /**

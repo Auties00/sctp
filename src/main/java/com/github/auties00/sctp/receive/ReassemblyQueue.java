@@ -95,7 +95,14 @@ public final class ReassemblyQueue {
     }
 
     private final int maxSizeBytes;
+    private final int maxMessageSize;
     private final int watermarkBytes;
+
+    /**
+     * Whether a message larger than {@link #maxMessageSize} was received; its fragments are no
+     * longer accounted for, as the association is aborted.
+     */
+    private boolean messageTooLarge;
     private int queuedBytes;
 
     /**
@@ -138,12 +145,29 @@ public final class ReassemblyQueue {
      *                               association, selecting the reassembly strategy
      */
     public ReassemblyQueue(int maxSizeBytes, boolean useMessageInterleaving) {
+        this(maxSizeBytes, Integer.MAX_VALUE, useMessageInterleaving);
+    }
+
+    /**
+     * Creates an empty reassembly queue that refuses messages larger than {@code maxMessageSize}.
+     *
+     * <p>The watermark is computed as {@code maxSizeBytes * HIGH_WATERMARK_FRACTION} with 32-bit
+     * float arithmetic, truncated to an integer.
+     *
+     * @param maxSizeBytes           the maximum number of bytes this queue may hold
+     * @param maxMessageSize         the largest message, in bytes, this queue reassembles; see
+     *                               {@link #isMessageTooLarge()}
+     * @param useMessageInterleaving whether message interleaving (RFC 8260 I-DATA) is used on the
+     *                               association, selecting the reassembly strategy
+     */
+    public ReassemblyQueue(int maxSizeBytes, int maxMessageSize, boolean useMessageInterleaving) {
         this.maxSizeBytes = maxSizeBytes;
+        this.maxMessageSize = maxMessageSize;
         this.watermarkBytes = (int) (maxSizeBytes * HIGH_WATERMARK_FRACTION);
         this.queuedBytes = 0;
         this.streams = useMessageInterleaving
-                ? new InterleavedReassembly()
-                : new TraditionalReassembly();
+                ? new InterleavedReassembly(maxMessageSize)
+                : new TraditionalReassembly(maxMessageSize);
         this.deferredResetStreams = null;
         this.rxMessagesCount = 0;
         this.reassembledMessages = new ArrayDeque<>();
@@ -212,11 +236,34 @@ public final class ReassemblyQueue {
             }
         }
 
-        var bytesAddedToQueue = streams.add(tsn, data, onReassembled);
+        if (data.payloadLength() > maxMessageSize) {
+            // A fragment larger than the limit belongs to a message larger than the limit.
+            messageTooLarge = true;
+            return;
+        }
+        int bytesAddedToQueue;
+        try {
+            bytesAddedToQueue = streams.add(tsn, data, onReassembled);
+        } catch (MessageTooLargeException _) {
+            messageTooLarge = true;
+            return;
+        }
 
         // May be negative when messages were assembled and delivered; the int addition wraps
         // deliberately.
         queuedBytes += bytesAddedToQueue;
+    }
+
+    /**
+     * Returns whether a message larger than the maximum message size this queue was created with
+     * was received, as a whole or in part. Its fragments are dropped as soon as they exceed the
+     * limit, so it is never delivered, and the queue stops accounting for them: once this returns
+     * {@code true} the association must be aborted.
+     *
+     * @return true if a message exceeded the maximum message size
+     */
+    public boolean isMessageTooLarge() {
+        return messageTooLarge;
     }
 
     /**

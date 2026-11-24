@@ -136,6 +136,7 @@ final class TransmissionControlBlock {
         this.dataTracker = new DataTracker(peerInitialTsn, options);
         this.reassemblyQueue = new ReassemblyQueue(
                 options.maxReceiverWindowBufferSize(),
+                options.maxReceivedMessageSize(),
                 capabilities.messageInterleaving());
         this.retransmissionQueue = new RetransmissionQueue(
                 events,

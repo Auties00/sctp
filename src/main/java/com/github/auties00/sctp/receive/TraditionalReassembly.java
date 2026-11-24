@@ -44,13 +44,24 @@ import java.util.function.Consumer;
 final class TraditionalReassembly implements ReassemblyStrategy {
     private final LinkedHashMap<StreamId, OrderedStream> ordered;
     private final LinkedHashMap<StreamId, UnorderedStream> unordered;
+    private final int maxMessageSize;
+
+    /**
+     * Creates empty reassembly streams accepting messages of any size.
+     */
+    TraditionalReassembly() {
+        this(Integer.MAX_VALUE);
+    }
 
     /**
      * Creates empty reassembly streams.
+     *
+     * @param maxMessageSize the largest message, in bytes, a stream reassembles
      */
-    TraditionalReassembly() {
+    TraditionalReassembly(int maxMessageSize) {
         this.ordered = new LinkedHashMap<>();
         this.unordered = new LinkedHashMap<>();
+        this.maxMessageSize = maxMessageSize;
     }
 
     @Override
@@ -58,11 +69,11 @@ final class TraditionalReassembly implements ReassemblyStrategy {
         var id = data.streamKey().id();
         if (data.streamKey().isOrdered()) {
             return ordered
-                    .computeIfAbsent(id, OrderedStream::new)
+                    .computeIfAbsent(id, streamId -> new OrderedStream(streamId, maxMessageSize))
                     .add(tsn, data, onReassembled);
         } else {
             return unordered
-                    .computeIfAbsent(id, UnorderedStream::new)
+                    .computeIfAbsent(id, streamId -> new UnorderedStream(streamId, maxMessageSize))
                     .add(tsn, data, onReassembled);
         }
     }
@@ -79,7 +90,7 @@ final class TraditionalReassembly implements ReassemblyStrategy {
         for (var skippedStream : skippedStreams) {
             if (skippedStream instanceof SkippedStream.ForwardTsn(StreamId streamId, _)) {
                 ret += ordered
-                        .computeIfAbsent(streamId, OrderedStream::new)
+                        .computeIfAbsent(streamId, id -> new OrderedStream(id, maxMessageSize))
                         .eraseTo(newCumulativeAck, skippedStream, onReassembled);
             }
         }
@@ -123,7 +134,7 @@ final class TraditionalReassembly implements ReassemblyStrategy {
     @Override
     public void restoreFromState(SuspendedAssociation state) {
         for (var stream : state.receive().orderedStreams()) {
-            ordered.put(new StreamId(stream.id()), OrderedStream.fromState(stream));
+            ordered.put(new StreamId(stream.id()), OrderedStream.fromState(stream, maxMessageSize));
         }
     }
 
@@ -158,11 +169,12 @@ final class TraditionalReassembly implements ReassemblyStrategy {
         /**
          * Creates an empty unordered stream.
          *
-         * @param streamId the id of the stream
+         * @param streamId       the id of the stream
+         * @param maxMessageSize the largest message, in bytes, the stream reassembles
          */
-        UnorderedStream(StreamId streamId) {
+        UnorderedStream(StreamId streamId, int maxMessageSize) {
             this.streamId = streamId;
-            this.intervals = new IntervalList<>();
+            this.intervals = new IntervalList<>(maxMessageSize);
         }
 
         /**
@@ -255,15 +267,18 @@ final class TraditionalReassembly implements ReassemblyStrategy {
         private final StreamId streamId;
         private IntervalList<TraditionalKey> intervals;
         private StreamSequenceNumber nextSsn;
+        private final int maxMessageSize;
 
         /**
          * Creates an empty ordered stream, expecting SSN zero next.
          *
-         * @param streamId the id of the stream
+         * @param streamId       the id of the stream
+         * @param maxMessageSize the largest message, in bytes, the stream reassembles
          */
-        OrderedStream(StreamId streamId) {
+        OrderedStream(StreamId streamId, int maxMessageSize) {
             this.streamId = streamId;
-            this.intervals = new IntervalList<>();
+            this.maxMessageSize = maxMessageSize;
+            this.intervals = new IntervalList<>(maxMessageSize);
             this.nextSsn = new StreamSequenceNumber(0);
         }
 
@@ -271,11 +286,12 @@ final class TraditionalReassembly implements ReassemblyStrategy {
          * Recreates an ordered stream from a handover snapshot entry. The stored next SSN is
          * truncated to the u16 range.
          *
-         * @param state the snapshot entry to restore from
+         * @param state          the snapshot entry to restore from
+         * @param maxMessageSize the largest message, in bytes, the stream reassembles
          * @return the restored stream
          */
-        static OrderedStream fromState(SuspendedAssociation.OrderedStream state) {
-            var stream = new OrderedStream(new StreamId(state.id()));
+        static OrderedStream fromState(SuspendedAssociation.OrderedStream state, int maxMessageSize) {
+            var stream = new OrderedStream(new StreamId(state.id()), maxMessageSize);
             stream.nextSsn = new StreamSequenceNumber((int) state.nextSsn());
             return stream;
         }
@@ -366,7 +382,7 @@ final class TraditionalReassembly implements ReassemblyStrategy {
          */
         void reset() {
             nextSsn = new StreamSequenceNumber(0);
-            intervals = new IntervalList<>();
+            intervals = new IntervalList<>(maxMessageSize);
         }
 
         /**

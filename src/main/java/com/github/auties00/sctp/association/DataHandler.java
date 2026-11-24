@@ -27,6 +27,7 @@ import com.github.auties00.sctp.packet.DataFragment;
 import com.github.auties00.sctp.packet.chunk.ErrorChunk;
 import com.github.auties00.sctp.packet.cause.NoUserDataErrorCause;
 import com.github.auties00.sctp.packet.cause.OutOfResourceErrorCause;
+import com.github.auties00.sctp.packet.cause.ProtocolViolationErrorCause;
 import com.github.auties00.sctp.packet.chunk.AbortChunk;
 import com.github.auties00.sctp.packet.chunk.SackChunk;
 import com.github.auties00.sctp.packet.SkippedStream;
@@ -125,7 +126,31 @@ final class DataHandler {
         }
         if (tcb.dataTracker().observe(now, tsn, false)) {
             tcb.reassemblyQueue().add(tsn, data);
+            abortIfMessageTooLarge(tcb);
         }
+    }
+
+    /**
+     * Aborts the association with a Protocol Violation error cause and
+     * {@link ErrorKind#PROTOCOL_VIOLATION} if the peer sent a message larger than
+     * {@link SctpOptions#maxReceivedMessageSize()}: such a message is never delivered, and the
+     * peer, which ignored the limit it was told, is not trusted to stop.
+     *
+     * @param tcb the control block of the association
+     * @return true if the association was aborted
+     */
+    boolean abortIfMessageTooLarge(TransmissionControlBlock tcb) {
+        if (!tcb.reassemblyQueue().isMessageTooLarge()) {
+            return false;
+        }
+        var reason = "Received a message larger than " + association.options.maxReceivedMessageSize() + " bytes";
+        association.events.add(new SocketEvent.SendPacket(
+                tcb.newPacket()
+                        .add(new AbortChunk(false, List.of(new ProtocolViolationErrorCause(reason))))
+                        .build()));
+        association.counters.packetSent();
+        association.internalClose(ErrorKind.PROTOCOL_VIOLATION, reason);
+        return true;
     }
 
     /**

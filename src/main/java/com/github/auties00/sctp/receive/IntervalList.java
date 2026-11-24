@@ -38,6 +38,20 @@ final class IntervalList<K extends ReassemblyKey<K>> {
     private final TreeMap<K, Interval<K>> intervals = new TreeMap<>();
 
     /**
+     * The largest message, in bytes, an interval may grow to.
+     */
+    private final int maxMessageSize;
+
+    /**
+     * Creates an empty list.
+     *
+     * @param maxMessageSize the largest message, in bytes, an interval may grow to
+     */
+    IntervalList(int maxMessageSize) {
+        this.maxMessageSize = maxMessageSize;
+    }
+
+    /**
      * Returns whether this list contains no intervals.
      *
      * @return true if this list is empty
@@ -64,8 +78,18 @@ final class IntervalList<K extends ReassemblyKey<K>> {
      * @param key  the key of the added chunk
      * @param data the added chunk
      * @return the interval containing the added chunk
+     * @throws MessageTooLargeException if the interval containing the chunk holds more than the
+     *                                  maximum message size
      */
     Interval<K> add(K key, DataFragment data) {
+        var interval = merge(key, data);
+        if (interval.bytes > maxMessageSize) {
+            throw MessageTooLargeException.INSTANCE;
+        }
+        return interval;
+    }
+
+    private Interval<K> merge(K key, DataFragment data) {
         // The interval immediately to the left (predecessor) and to the right (successor).
         var leftEntry = intervals.lowerEntry(key);
         var rightEntry = intervals.ceilingEntry(key);
@@ -80,12 +104,14 @@ final class IntervalList<K extends ReassemblyKey<K>> {
             intervals.remove(right.start);
             left.end = right.end;
             left.hasEnd = right.hasEnd;
+            left.bytes += data.payloadLength() + right.bytes;
             left.payload.addLast(data);
             left.payload.addAll(right.payload);
             return left;
         } else if (extendLeft) {
             left.end = key;
             left.hasEnd = data.isEnd();
+            left.bytes += data.payloadLength();
             left.payload.addLast(data);
             return left;
         } else if (extendRight) {
@@ -97,6 +123,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
             if (data.isBeginning()) {
                 right.ppid = data.ppid();
             }
+            right.bytes += data.payloadLength();
             right.payload.addFirst(data);
             intervals.put(key, right);
             return right;

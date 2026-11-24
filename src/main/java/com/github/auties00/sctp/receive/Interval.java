@@ -60,6 +60,11 @@ final class Interval<K extends ReassemblyKey<K>> {
     PayloadProtocolId ppid;
 
     /**
+     * The number of user data bytes of the fragments in this interval.
+     */
+    long bytes;
+
+    /**
      * The fragments that make up this interval, in order; each references its user data without a
      * copy.
      */
@@ -83,6 +88,7 @@ final class Interval<K extends ReassemblyKey<K>> {
         this.ppid = ppid;
         this.payload = new ArrayDeque<>();
         this.payload.addLast(payload);
+        this.bytes = payload.payloadLength();
     }
 
     /**

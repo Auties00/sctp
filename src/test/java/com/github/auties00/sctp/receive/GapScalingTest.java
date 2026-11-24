@@ -74,7 +74,7 @@ class GapScalingTest {
 
     // Complete messages at every other key, highest first, then drained from the front.
     private static long floodIntervals(int n) {
-        var list = new IntervalList<TraditionalReassembly.TraditionalKey>();
+        var list = new IntervalList<TraditionalReassembly.TraditionalKey>(Integer.MAX_VALUE);
         var sequencer = new DataSequencer(new StreamId(0));
         var payload = new byte[1];
         var fragments = new com.github.auties00.sctp.packet.DataFragment[n + 1];

@@ -56,7 +56,7 @@ class IntervalListTest {
 
     @Test
     void addIndependentIntervals() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         // Add [3]
@@ -82,7 +82,7 @@ class IntervalListTest {
 
     @Test
     void addMergeLeft() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         // [10] (Begin)
@@ -101,7 +101,7 @@ class IntervalListTest {
 
     @Test
     void addMergeRight() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         // [11] (End)
@@ -123,7 +123,7 @@ class IntervalListTest {
 
     @Test
     void addDoesntMergeRightOnBeginEndBorder() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         // [11] (End)
@@ -150,7 +150,7 @@ class IntervalListTest {
 
     @Test
     void addMergeBothFillingGap() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         // [10] (Begin)
@@ -175,7 +175,7 @@ class IntervalListTest {
 
     @Test
     void addWrappingInterval() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         // [u32::MAX] (Begin)
@@ -197,7 +197,7 @@ class IntervalListTest {
 
     @Test
     void popIfCompleteExtractsAssembled() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         // [10] Complete
@@ -221,7 +221,7 @@ class IntervalListTest {
 
     @Test
     void retainRemovesMatchingIntervals() {
-        var list = new IntervalList<TestKey>();
+        var list = new IntervalList<TestKey>(Integer.MAX_VALUE);
         var seq = new DataSequencer(new StreamId(0));
 
         list.add(new TestKey(new TransmissionSequenceNumber(10)), seq.ordered(bytes("p0"), "BE"));

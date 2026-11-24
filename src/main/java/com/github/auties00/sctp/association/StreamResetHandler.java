@@ -151,6 +151,11 @@ final class StreamResetHandler {
             }
         }
 
+        // A performed reset replays the data deferred behind it, which may hold a message too large.
+        if (association.dataHandler.abortIfMessageTooLarge(tcb)) {
+            return;
+        }
+
         if (!responses.isEmpty()) {
             association.events.add(new SocketEvent.SendPacket(
                     tcb.newPacket().add(new ReConfigChunk(responses)).build()));

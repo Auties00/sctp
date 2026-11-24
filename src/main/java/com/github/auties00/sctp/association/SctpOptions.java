@@ -73,10 +73,19 @@ import java.util.OptionalInt;
  * @param maxMessageSize                           the largest allowed message payload to be sent.
  *                                                 Messages will be rejected if their payload is
  *                                                 larger than this value. Note that this doesn't
- *                                                 affect incoming messages, which may be larger
- *                                                 than this value (but smaller than
- *                                                 {@code maxReceiverWindowBufferSize})
+ *                                                 affect incoming messages, which
+ *                                                 {@code maxReceivedMessageSize} limits
  *                                                 (default: 262144)
+ * @param maxReceivedMessageSize                   the largest allowed payload of a received
+ *                                                 message. The fragments of a larger message are
+ *                                                 dropped as soon as they exceed it, the message
+ *                                                 is never delivered, and the association is
+ *                                                 aborted with a Protocol Violation error cause
+ *                                                 and {@link com.github.auties00.sctp.ErrorKind#PROTOCOL_VIOLATION}. A
+ *                                                 message must also fit in
+ *                                                 {@code maxReceiverWindowBufferSize} to be
+ *                                                 received (default: {@link Integer#MAX_VALUE},
+ *                                                 no limit)
  * @param defaultStreamPriority                    the default stream priority. It can be
  *                                                 overridden by
  *                                                 {@code setStreamPriority(StreamId, int)} on the socket.
@@ -243,6 +252,7 @@ public record SctpOptions(
         int announcedMaximumOutgoingStreams,
         int mtu,
         int maxMessageSize,
+        int maxReceivedMessageSize,
         int defaultStreamPriority,
         int maxReceiverWindowBufferSize,
         int maxSendBufferSize,
@@ -280,6 +290,7 @@ public record SctpOptions(
             0xFFFF,
             1191,
             256 * 1024,
+            Integer.MAX_VALUE,
             256,
             5 * 1024 * 1024,
             2_000_000,
@@ -329,6 +340,7 @@ public record SctpOptions(
         requireU16(defaultStreamPriority, "defaultStreamPriority");
         requireNonNegative(mtu, "mtu");
         requireNonNegative(maxMessageSize, "maxMessageSize");
+        requireNonNegative(maxReceivedMessageSize, "maxReceivedMessageSize");
         requireNonNegative(maxReceiverWindowBufferSize, "maxReceiverWindowBufferSize");
         requireNonNegative(maxSendBufferSize, "maxSendBufferSize");
         requireNonNegative(perStreamSendQueueLimit, "perStreamSendQueueLimit");
@@ -440,6 +452,7 @@ public record SctpOptions(
         private int announcedMaximumOutgoingStreams;
         private int mtu;
         private int maxMessageSize;
+        private int maxReceivedMessageSize;
         private int defaultStreamPriority;
         private int maxReceiverWindowBufferSize;
         private int maxSendBufferSize;
@@ -478,6 +491,7 @@ public record SctpOptions(
             this.announcedMaximumOutgoingStreams = source.announcedMaximumOutgoingStreams;
             this.mtu = source.mtu;
             this.maxMessageSize = source.maxMessageSize;
+            this.maxReceivedMessageSize = source.maxReceivedMessageSize;
             this.defaultStreamPriority = source.defaultStreamPriority;
             this.maxReceiverWindowBufferSize = source.maxReceiverWindowBufferSize;
             this.maxSendBufferSize = source.maxSendBufferSize;
@@ -578,6 +592,18 @@ public record SctpOptions(
          */
         public Builder maxMessageSize(int maxMessageSize) {
             this.maxMessageSize = maxMessageSize;
+            return this;
+        }
+
+        /**
+         * Sets the largest allowed payload of a received message. See
+         * {@link SctpOptions#maxReceivedMessageSize()}.
+         *
+         * @param maxReceivedMessageSize the largest allowed received message payload
+         * @return this builder
+         */
+        public Builder maxReceivedMessageSize(int maxReceivedMessageSize) {
+            this.maxReceivedMessageSize = maxReceivedMessageSize;
             return this;
         }
 
@@ -952,6 +978,7 @@ public record SctpOptions(
                     announcedMaximumOutgoingStreams,
                     mtu,
                     maxMessageSize,
+                    maxReceivedMessageSize,
                     defaultStreamPriority,
                     maxReceiverWindowBufferSize,
                     maxSendBufferSize,

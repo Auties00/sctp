@@ -556,13 +556,28 @@ public final class SctpSocket implements AutoCloseable {
 
         /**
          * Sets the largest allowed payload of a sent message; larger sends are rejected. Incoming
-         * messages are not affected (default: 262144).
+         * messages are limited by {@link #maxReceivedMessageSize(int)} instead (default: 262144).
          *
          * @param maxMessageSize the largest allowed sent payload, in bytes
          * @return this builder
          */
         public B maxMessageSize(int maxMessageSize) {
             options.maxMessageSize(maxMessageSize);
+            return self();
+        }
+
+        /**
+         * Sets the largest allowed payload of a received message (default: no limit). A peer
+         * that sends a larger message gets it dropped, never delivered, and the association
+         * aborted with a Protocol Violation error cause, failing with
+         * {@link ErrorKind#PROTOCOL_VIOLATION}. A message must also fit in the receive window to
+         * be received.
+         *
+         * @param maxReceivedMessageSize the largest allowed received payload, in bytes
+         * @return this builder
+         */
+        public B maxReceivedMessageSize(int maxReceivedMessageSize) {
+            options.maxReceivedMessageSize(maxReceivedMessageSize);
             return self();
         }
 
