@@ -1106,4 +1106,70 @@ class SendQueueTest {
         assertNotNull(chunk2);
         assertEquals(new StreamSequenceNumber(1), chunk2.data().ssn());
     }
+
+    @Test
+    void interleavingStartsNewMessagesOnlyWithinHalfThePeerWindow() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        q.enableMessageInterleaving(true);
+        // A window of four messages leaves two to started messages: two are interleaved, never three.
+        q.limitInterleavedMessages(4 * 2 * MTU);
+        for (var stream = 1; stream <= 4; stream++) {
+            add(q, new StreamId(stream), PPID, new byte[2 * MTU]);
+        }
+        var started = new java.util.LinkedHashSet<Integer>();
+        var open = new java.util.HashSet<Integer>();
+        var maxOpen = 0;
+        var produced = 0;
+        DataToSend chunk;
+        while ((chunk = q.produce(START_TIME, MTU)) != null) {
+            var stream = chunk.data().streamKey().id().value();
+            started.add(stream);
+            if (chunk.data().isEnd()) {
+                open.remove(stream);
+            } else {
+                open.add(stream);
+            }
+            maxOpen = Math.max(maxOpen, open.size());
+            produced++;
+        }
+        assertEquals(8, produced);
+        assertEquals(java.util.Set.of(1, 2, 3, 4), started);
+        assertEquals(2, maxOpen, "messages were not interleaved, or more than fit were started");
+    }
+
+    @Test
+    void interleavingStartsAMessageLargerThanTheLimitWhenNoOtherIsStarted() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        q.enableMessageInterleaving(true);
+        q.limitInterleavedMessages(10);
+        add(q, new StreamId(1), PPID, new byte[30]);
+        add(q, new StreamId(2), PPID, new byte[30]);
+        var streams = new ArrayList<Integer>();
+        DataToSend chunk;
+        while ((chunk = q.produce(START_TIME, 10)) != null) {
+            streams.add(chunk.data().streamKey().id().value());
+        }
+        assertEquals(List.of(1, 1, 1, 2, 2, 2), streams);
+    }
+
+    @Test
+    void discardedStartedMessageReleasesTheLimit() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        q.enableMessageInterleaving(true);
+        // 30 bytes of started messages: one 20-byte message at a time.
+        q.limitInterleavedMessages(60);
+        add(q, new StreamId(1), PPID, new byte[20]);
+        add(q, new StreamId(2), PPID, new byte[20]);
+        var first = q.produce(START_TIME, 5);
+        assertNotNull(first);
+        var second = q.produce(START_TIME, 5);
+        assertNotNull(second);
+        assertEquals(first.data().streamKey().id(), second.data().streamKey().id(),
+                "a second message was started beyond the limit");
+        q.discard(first.data().streamKey().id(), first.messageId());
+        var next = q.produce(START_TIME, 5);
+        assertNotNull(next);
+        assertFalse(first.data().streamKey().id().equals(next.data().streamKey().id()));
+        assertTrue(next.data().isBeginning());
+    }
 }

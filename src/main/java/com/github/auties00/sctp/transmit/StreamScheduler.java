@@ -18,6 +18,7 @@ import com.github.auties00.sctp.StreamId;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * Keeps track of all active streams and decides which stream that the next data chunk can be sent
@@ -85,6 +86,37 @@ final class StreamScheduler {
         if (activeStream == null) {
             for (var stream : activeStreams) {
                 if (activeStream == null || stream.compareTo(activeStream) < 0) {
+                    activeStream = stream;
+                }
+            }
+        }
+        if (activeStream == null) {
+            return null;
+        }
+
+        return new Candidate(activeStream.streamId, Math.min(activeStream.bytesRemaining, maxSize));
+    }
+
+    /**
+     * Like {@link #peek(int)}, but only proposes a stream that {@code eligible} accepts: the
+     * current stream if it is eligible, otherwise the eligible stream that is next in scheduling
+     * order. The other streams keep their scheduling state and are proposed again once they are
+     * eligible.
+     *
+     * @param maxSize  the available space, in bytes
+     * @param eligible accepts the streams that may produce now
+     * @return the stream to produce from and the number of bytes to produce, or null if no active
+     *         stream is eligible
+     */
+    Candidate peek(int maxSize, Predicate<StreamId> eligible) {
+        var activeStream = currentStream != null ? findStream(currentStream) : null;
+        if (activeStream != null && !eligible.test(activeStream.streamId)) {
+            activeStream = null;
+        }
+        if (activeStream == null) {
+            for (var stream : activeStreams) {
+                if ((activeStream == null || stream.compareTo(activeStream) < 0)
+                        && eligible.test(stream.streamId)) {
                     activeStream = stream;
                 }
             }

@@ -83,6 +83,26 @@ public final class SendQueue {
     private final List<StreamingMessage> expiredStreamingMessages = new ArrayList<>();
 
     /**
+     * The most bytes of messages that have produced a fragment but not their ending fragment
+     * (started messages) that may be outstanding before another message is started, while message
+     * interleaving is enabled; {@link Long#MAX_VALUE} for no limit. See
+     * {@link #limitInterleavedMessages(long)}.
+     */
+    private long startedMessageBudget = Long.MAX_VALUE;
+
+    /**
+     * The total size, in bytes, of the started messages, each counted with the size it had when
+     * its first fragment was produced ({@link Item#startedBytes}).
+     */
+    private long startedMessageBytes;
+
+    /**
+     * The number of started messages: messages that have produced a fragment but not their
+     * ending fragment, and are still enqueued.
+     */
+    private int startedMessages;
+
+    /**
      * Creates an empty send queue.
      *
      * @param maxPayloadBytes the maximum payload size of a fragment, in bytes
@@ -132,6 +152,74 @@ public final class SendQueue {
     }
 
     /**
+     * Limits how many messages are started at once while message interleaving (RFC 8260) is
+     * enabled, given the receiver window the peer announced in its INIT or INIT-ACK chunk.
+     *
+     * <p>With interleaving, the fragments of messages on different streams are produced in turn,
+     * so every message enqueued at the same time is partially sent at once. The receiver must hold
+     * the fragments of every partially received message until the message is complete, so once
+     * the started messages are larger together than its reassembly buffer no message can complete
+     * and the buffer stays full: the receiver can only abort the association (RFC 9260 lets it
+     * renege on gap-acknowledged data only, and in-order fragments are cumulatively
+     * acknowledged). A new message is therefore started only while the started messages, the new
+     * one included, fit in half of the announced window; the other half covers the fragments in
+     * flight and the assembled messages the reader has not taken yet. A message is always started
+     * when no other is, so a message larger than the limit is still sent, alone, as it would be
+     * without interleaving.
+     *
+     * @param peerReceiveWindow the receiver window the peer announced at association setup, in
+     *                          bytes, as an unsigned value
+     */
+    public void limitInterleavedMessages(long peerReceiveWindow) {
+        startedMessageBudget = Math.max(1, peerReceiveWindow / 2);
+    }
+
+    /**
+     * Returns whether the head item of a stream may produce its next fragment under the started
+     * message limit of {@link #limitInterleavedMessages(long)}: a started message always may, and a
+     * new message may when no message is started or the started messages and the new one fit in
+     * the limit.
+     *
+     * @param streamId the stream whose head item is checked
+     * @return true if the stream may produce now
+     */
+    private boolean mayProduce(StreamId streamId) {
+        if (!enableMessageInterleaving || startedMessages == 0) {
+            return true;
+        }
+        var stream = streams.get(streamId);
+        var item = stream == null ? null : stream.items.peekFirst();
+        return item == null
+                || item.startedBytes != 0
+                || startedMessageBytes + item.remainingSize <= startedMessageBudget;
+    }
+
+    /**
+     * Counts an item as started, with its size when its first fragment is produced.
+     *
+     * @param item the item whose first, non-ending fragment is being produced
+     */
+    private void markStarted(Item item) {
+        item.startedBytes = Math.max(1, (long) item.remainingOffset + item.remainingSize);
+        startedMessageBytes += item.startedBytes;
+        startedMessages++;
+    }
+
+    /**
+     * Stops counting an item as started, if it was: called when it produces its ending fragment,
+     * is removed from the queue, or is rewound.
+     *
+     * @param item the item that ends, leaves the queue or is rewound
+     */
+    private void clearStarted(Item item) {
+        if (item.startedBytes != 0) {
+            startedMessageBytes -= item.startedBytes;
+            startedMessages--;
+            item.startedBytes = 0;
+        }
+    }
+
+    /**
      * Returns the byte count to report to the scheduler for the head item of a stream, or zero
      * when the stream has no items (which deactivates the stream).
      *
@@ -163,6 +251,11 @@ public final class SendQueue {
     private StreamScheduler.Candidate getStreamToProduceFrom(SocketTime now, int maxSize) {
         while (true) {
             var peeked = scheduler.peek(maxSize);
+            if (peeked != null && !mayProduce(peeked.streamId())) {
+                // The scheduler proposes a new message while the started messages fill the limit:
+                // produce from a started message, or from a new one that fits, instead.
+                peeked = scheduler.peek(maxSize, this::mayProduce);
+            }
             if (peeked == null) {
                 return null;
             }
@@ -181,6 +274,7 @@ public final class SendQueue {
                     expiredStreamingMessages.add(item.streaming);
                 }
                 markStreamingRemoved(item);
+                clearStarted(item);
                 stream.items.pollFirst();
                 scheduler.setBytesRemaining(
                         streamId,
@@ -421,6 +515,7 @@ public final class SendQueue {
         bufferedAmount.subtract(item.remainingSize);
         addLifecycleEvents(events, item.attributes.lifecycleId());
         markStreamingRemoved(item);
+        clearStarted(item);
         if (wasHead) {
             if (stream.pauseState == PauseState.PENDING) {
                 stream.pauseState = PauseState.PAUSED;
@@ -468,6 +563,11 @@ public final class SendQueue {
                 && (item.streaming == null || item.streaming.finished);
         var fsn = item.currentFsn;
         var lifecycleId = isEnd ? item.attributes.lifecycleId() : null;
+        if (isEnd) {
+            clearStarted(item);
+        } else if (isBeginning) {
+            markStarted(item);
+        }
         item.currentFsn = item.currentFsn.plus(1);
         byte[] payload;
         int payloadOffset;
@@ -567,6 +667,7 @@ public final class SendQueue {
         stream.bufferedAmount.subtract(item.remainingSize);
         addLifecycleEvents(events, item.attributes.lifecycleId());
         markStreamingRemoved(item);
+        clearStarted(item);
         stream.items.pollFirst();
 
         if (stream.pauseState == PauseState.PENDING) {
@@ -620,6 +721,7 @@ public final class SendQueue {
                 bufferedAmount.subtract(item.remainingSize);
                 addLifecycleEvents(events, item.attributes.lifecycleId());
                 markStreamingRemoved(item);
+                clearStarted(item);
                 iterator.remove();
             }
         }
@@ -742,6 +844,7 @@ public final class SendQueue {
                     bufferedAmount.subtract(streamingItem.remainingSize);
                     addLifecycleEvents(events, streamingItem.attributes.lifecycleId());
                     markStreamingRemoved(streamingItem);
+                    clearStarted(streamingItem);
                     iterator.remove();
                     droppedStreaming = true;
                 }
@@ -751,6 +854,7 @@ public final class SendQueue {
                 var itemSize = item.message.payload().remaining();
                 bufferedAmount.add(itemSize - item.remainingSize);
                 stream.bufferedAmount.add(itemSize - item.remainingSize);
+                clearStarted(item);
                 item.remainingOffset = 0;
                 item.remainingSize = itemSize;
                 scheduler.setBytesRemaining(entry.getKey(), itemSize, stream.priority, enableMessageInterleaving);
@@ -976,6 +1080,13 @@ public final class SendQueue {
          * The current Fragment Sequence Number, incremented for each fragment.
          */
         FragmentSequenceNumber currentFsn;
+
+        /**
+         * The size, in bytes, the message is counted with among the started messages of the
+         * queue, or zero when it is not started (no fragment produced, or the ending fragment
+         * produced).
+         */
+        long startedBytes;
 
         Item(OutgoingMessageId messageId, Message message, MessageAttributes attributes) {
             this(messageId, message, attributes, null);

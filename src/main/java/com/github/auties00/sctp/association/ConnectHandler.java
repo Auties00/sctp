@@ -361,6 +361,7 @@ final class ConnectHandler {
         }
 
         association.sendQueue.enableMessageInterleaving(capabilities.messageInterleaving());
+        association.sendQueue.limitInterleavedMessages(Integer.toUnsignedLong(chunk.aRwnd()));
         var t1Cookie = new BackoffTimer(
                 association.options.t1CookieTimeout(),
                 BackoffAlgorithm.EXPONENTIAL,
@@ -571,6 +572,7 @@ final class ConnectHandler {
      */
     private void establishNewTcb(SocketTime now, StateCookie cookie, boolean resetQueue) {
         association.sendQueue.enableMessageInterleaving(cookie.capabilities().messageInterleaving());
+        association.sendQueue.limitInterleavedMessages(Integer.toUnsignedLong(cookie.aRwnd()));
 
         if (resetQueue) {
             association.sendQueue.reset();
