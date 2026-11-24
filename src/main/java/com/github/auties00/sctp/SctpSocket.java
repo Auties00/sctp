@@ -2750,8 +2750,12 @@ public final class SctpSocket implements AutoCloseable {
                         deathCauseCodes = engine.abortCauseCodes();
                         // The association is dead and the socket owns its transport: release
                         // the transport (and with it the parked reader thread) right away
-                        // instead of leaking both until the user gets around to close()
-                        callbacks.add(this::closeTransportQuietly);
+                        // instead of leaking both until the user gets around to close(), once
+                        // the ABORT the engine queued with the event is written
+                        callbacks.add(() -> {
+                            flushWrites();
+                            closeTransportQuietly();
+                        });
                     }
                 }
                 case SocketEvent.ConnectionRestarted() -> LOGGER.log(

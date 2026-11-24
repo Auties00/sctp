@@ -198,6 +198,23 @@ class SctpSocketTest {
     }
 
     @Test
+    void oversizedReceivedMessageAbortsBothEnds() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var transports = loopbackTransportPair();
+            try (var passive = builderFor(transports[0], "A").maxReceivedMessageSize(1000).unconnected();
+                 var active = builderFor(transports[1], "Z").connect(CONNECT_TIMEOUT)) {
+                active.selectStream(StreamId.of(1)).send(PROTOCOL, ByteBuffer.wrap(new byte[3000]));
+                var local = assertThrows(AssociationAbortedException.class, passive::receive);
+                assertEquals(ErrorKind.PROTOCOL_VIOLATION, local.kind());
+                // The ABORT reaches the sender before the receiver releases its transport
+                var remote = assertThrows(AssociationAbortedException.class, () -> active.receive(RECEIVE_TIMEOUT));
+                assertEquals(ErrorKind.PEER_REPORTED, remote.kind(), remote.getMessage());
+                assertTrue(remote.causeCodes().contains(13), "Protocol Violation cause: " + remote.causeCodes());
+            }
+        });
+    }
+
+    @Test
     void receiveReturnsNullOnTimeout() {
         assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
             var sockets = connectedPair();
