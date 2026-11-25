@@ -582,6 +582,18 @@ public final class RetransmissionQueue {
 
         var maxBytes = SctpMath.roundDownTo4(
                 (int) Math.min(maxBytesToSend(), bytesRemainingInPacket));
+        if (unackedItems() == 0 && outstandingData.hasDataToBeRetransmitted()) {
+            // From <https://datatracker.ietf.org/doc/html/rfc9260#section-6.1>:
+            //
+            //   B)  [...] If data is available, the sender SHOULD exceed cwnd by up to (PMDCS - 1)
+            //       bytes on a new data transmission if the flightsize does not currently reach
+            //       cwnd. The breach of cwnd MUST constitute one packet only.
+            //
+            // With nothing in flight, the earliest chunk waiting for retransmission is therefore
+            // sent whatever its size, as the chunks are retransmitted in TSN order and one larger
+            // than cwnd would otherwise never be.
+            maxBytes = SctpMath.roundDownTo4(bytesRemainingInPacket);
+        }
         var toBeSent = outstandingData.drainChunksToRetransmit(now, maxBytes);
         var packetBytesRetransmitted = packetBytes(toBeSent);
         maxBytes -= packetBytesRetransmitted;
@@ -592,7 +604,14 @@ public final class RetransmissionQueue {
             commitRetransmitEvent(false, toBeSent.size());
         }
 
-        while (maxBytes > dataChunkHeaderSize) {
+        // From <https://datatracker.ietf.org/doc/html/rfc9260#section-6.1>:
+        //
+        //   C)  When the time comes for the sender to transmit, before sending new DATA chunks,
+        //       the sender MUST first transmit any outstanding DATA chunks that are marked for
+        //       retransmission (limited by the current cwnd).
+        //
+        // So no new data fills the room a chunk waiting for retransmission did not fit in.
+        while (maxBytes > dataChunkHeaderSize && !outstandingData.hasDataToBeRetransmitted()) {
             assert SctpMath.isDivisibleBy4(maxBytes);
 
             var chunk = produce.produce(

@@ -1218,13 +1218,17 @@ class RetransmissionQueueTest {
                 rtx.chunkStates());
 
         var discardedStreamIds = new ArrayList<StreamId>();
-        rtx.getChunksToSend(now, MTU, (bytes, discard) -> {
+        ChunkProducer producer = (bytes, discard) -> {
             for (var entry : discard) {
                 discardedStreamIds.add(entry.streamId());
                 sq.discard(entry.streamId(), entry.messageId());
             }
             return sq.produce(now, bytes);
-        });
+        };
+        // TSN 11 is retransmitted before any new data is produced, and fills the packet.
+        assertEquals(List.of(new TransmissionSequenceNumber(11)), getTsns(rtx.getChunksToSend(now, MTU, producer)));
+        handleSackNow(rtx, new TransmissionSequenceNumber(12));
+        rtx.getChunksToSend(now, MTU, producer);
         assertEquals(List.of(new StreamId(1)), discardedStreamIds);
     }
 
@@ -1867,6 +1871,39 @@ class RetransmissionQueueTest {
         // 56 chunks are retransmitted: one per round trip while cwnd stays at one PMDCS, about
         // log2(56) round trips when it doubles each round trip.
         assertTrue(roundTrips <= 10, "backlog drained in " + roundTrips + " round trips");
+    }
+
+    // Chunks are retransmitted in TSN order, before any new data: a later, smaller chunk taking the
+    // room the earliest one does not fit in would keep the earliest, which the cumulative ack waits
+    // for, from being retransmitted until T3-rtx expires again.
+    @Test
+    void retransmitsInTsnOrderBeforeNewData() {
+        var events = new Events();
+        var sq = new SendQueue(MTU, SctpOptions.defaults(), events);
+        var rtx = createQueue(false, false, events);
+        rtx.setCwnd(A_RWND);
+        for (var size : new int[]{600, 800, 100}) {
+            sq.add(now, new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(new byte[size])),
+                    SendOptions.defaults());
+            var packet = size + DataChunk.HEADER_SIZE;
+            assertEquals(1, rtx.getChunksToSend(now, packet, (bytes, _) -> sq.produce(now, bytes)).size());
+        }
+
+        now = Objects.requireNonNull(rtx.nextTimeout());
+        assertTrue(rtx.handleTimeout(now));
+        sq.add(now, new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(new byte[100])),
+                SendOptions.defaults());
+
+        // One PMDCS of cwnd holds TSN 10 (616 bytes) and TSN 12 (116 bytes), but TSN 11 (816 bytes)
+        // comes first.
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                getTsns(rtx.getChunksToSend(now, roundDownTo4(MTU), (bytes, _) -> sq.produce(now, bytes))));
+        assertTrue(rtx.getChunksToSend(now, roundDownTo4(MTU), (bytes, _) -> sq.produce(now, bytes)).isEmpty());
+
+        handleSackNow(rtx, new TransmissionSequenceNumber(10));
+        assertEquals(List.of(new TransmissionSequenceNumber(11), new TransmissionSequenceNumber(12),
+                        new TransmissionSequenceNumber(13)),
+                getTsns(rtx.getChunksToSend(now, roundDownTo4(MTU), (bytes, _) -> sq.produce(now, bytes))));
     }
 
     private static TransmissionSequenceNumber highestContiguous(TransmissionSequenceNumber cumulative,

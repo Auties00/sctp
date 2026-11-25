@@ -291,14 +291,20 @@ final class OutstandingData {
             assert !item.isAcked();
 
             var size = SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payloadLength());
-            if (size <= maxSize) {
-                item.markAsRetransmitted(now);
-                result.add(new SentChunk(tsn, item.data));
-                maxSize -= size;
-                unackedPayloadBytes += item.data.payloadLength();
-                unackedPacketBytes += size;
-                unackedItems += 1;
+            if (size > maxSize) {
+                // The chunks are retransmitted in TSN order, the earliest first (RFC 9260 sections
+                // 6.3.3 and 7.2.4): taking a later, smaller chunk instead would spend every room
+                // smaller than the earliest one on later chunks, so the earliest, which the
+                // cumulative ack and every ordered stream wait for, would never fit before
+                // T3-rtx expired.
+                break;
             }
+            item.markAsRetransmitted(now);
+            result.add(new SentChunk(tsn, item.data));
+            maxSize -= size;
+            unackedPayloadBytes += item.data.payloadLength();
+            unackedPacketBytes += size;
+            unackedItems += 1;
             if (maxSize <= dataChunkHeaderSize) {
                 break;
             }
