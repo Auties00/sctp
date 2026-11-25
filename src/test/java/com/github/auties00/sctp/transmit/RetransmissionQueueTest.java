@@ -1793,4 +1793,88 @@ class RetransmissionQueueTest {
 
         expectNoEvent(nextEvent(events));
     }
+
+    // A T3-rtx expiry while in Fast Recovery must leave Fast Recovery, or the slow start of RFC
+    // 9260 section 7.2.3 can never raise cwnd above one MTU until the old exit point is acked.
+    @Test
+    void slowStartsAfterT3ExpiryDuringFastRecovery() {
+        var events = new Events();
+        var sq = new SendQueue(MTU, SctpOptions.defaults(), events);
+        var rtx = createQueue(false, false, events);
+        var mtu = SctpOptions.defaults().mtu();
+        var messages = 60;
+        // One 1000-byte message per packet, so every TSN is one whole message.
+        var packetSize = 1000 + DataChunk.HEADER_SIZE;
+        rtx.setCwnd(A_RWND);
+
+        for (var i = 0; i < messages; i++) {
+            sq.add(now,
+                    new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(new byte[1000])),
+                    SendOptions.defaults());
+        }
+        var sent = 0;
+        List<SentChunk> chunks;
+        while (!(chunks = rtx.getChunksToSend(now, packetSize, (bytes, _) -> sq.produce(now, bytes))).isEmpty()) {
+            sent += chunks.size();
+        }
+        assertEquals(messages, sent);
+        var lastTsn = new TransmissionSequenceNumber(10 + messages - 1);
+
+        // TSN 11 is lost: three SACKs reporting 12, 12-13 and 12-14 make it fast retransmitted,
+        // which enters Fast Recovery with the last TSN as the exit point.
+        for (var end = 2; end <= 4; end++) {
+            rtx.handleSack(now, new SackChunk(new TransmissionSequenceNumber(10), A_RWND,
+                    List.of(new GapAckBlock(2, end)), List.of()));
+        }
+        assertEquals(List.of(new TransmissionSequenceNumber(11)),
+                getTsns(rtx.getChunksForFastRetransmit(now, MTU)));
+
+        now = Objects.requireNonNull(rtx.nextTimeout());
+        assertTrue(rtx.handleTimeout(now));
+        assertEquals(mtu, rtx.cwnd());
+
+        // Every chunk is acknowledged by its own SACK, as a receiver acking each packet would,
+        // and the sender sends what cwnd allows after each SACK. A chunk sent in response to the
+        // SACK of a chunk of round trip r belongs to round trip r + 1.
+        var acked = new ArrayList<>(List.of(new TransmissionSequenceNumber(12),
+                new TransmissionSequenceNumber(13), new TransmissionSequenceNumber(14)));
+        record InFlight(TransmissionSequenceNumber tsn, int roundTrip) {
+        }
+        var inFlight = new ArrayDeque<InFlight>();
+        while (!(chunks = rtx.getChunksToSend(now, packetSize, (bytes, _) -> sq.produce(now, bytes))).isEmpty()) {
+            chunks.forEach(chunk -> inFlight.add(new InFlight(chunk.tsn(), 1)));
+        }
+        assertEquals(1, inFlight.size());
+        var roundTrips = 1;
+        var firstSack = true;
+        while (!inFlight.isEmpty()) {
+            var oldest = inFlight.poll();
+            now = now.plus(Duration.ofMillis(1));
+            acked.add(oldest.tsn());
+            handleSackNow(rtx, highestContiguous(rtx.lastCumulativeAckedTsn(), acked));
+            if (firstSack) {
+                assertTrue(rtx.cwnd() > mtu, "cwnd did not grow after the expiry: " + rtx.cwnd());
+                firstSack = false;
+            }
+            while (!(chunks = rtx.getChunksToSend(now, packetSize, (bytes, _) -> sq.produce(now, bytes))).isEmpty()) {
+                for (var chunk : chunks) {
+                    inFlight.add(new InFlight(chunk.tsn(), oldest.roundTrip() + 1));
+                    roundTrips = Math.max(roundTrips, oldest.roundTrip() + 1);
+                }
+            }
+        }
+        assertEquals(lastTsn, rtx.lastCumulativeAckedTsn());
+        // 56 chunks are retransmitted: one per round trip while cwnd stays at one PMDCS, about
+        // log2(56) round trips when it doubles each round trip.
+        assertTrue(roundTrips <= 10, "backlog drained in " + roundTrips + " round trips");
+    }
+
+    private static TransmissionSequenceNumber highestContiguous(TransmissionSequenceNumber cumulative,
+                                                                List<TransmissionSequenceNumber> acked) {
+        var next = cumulative;
+        while (acked.contains(next.plus(1))) {
+            next = next.plus(1);
+        }
+        return next;
+    }
 }

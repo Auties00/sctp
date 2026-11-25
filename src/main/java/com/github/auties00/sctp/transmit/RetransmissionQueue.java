@@ -461,6 +461,13 @@ public final class RetransmissionQueue {
         // Errata: <https://datatracker.ietf.org/doc/html/rfc8540#section-3.11>
         partialBytesAcked = 0;
 
+        // The expiry ends Fast Recovery, as a retransmission timeout ends recovery in TCP (RFC
+        // 6582 section 3.2, RFC 5681 section 3.1): section 7.2.3 restarts the sender in slow
+        // start from one PMDCS, and section 7.2.1 forbids raising cwnd while in Fast Recovery,
+        // so keeping the exit point set before the expiry would hold cwnd at one PMDCS until
+        // the whole old flight, every chunk of which `nackAll` marks below, is acknowledged.
+        fastRecoveryExitTsn = null;
+
         // From <https://datatracker.ietf.org/doc/html/rfc9260#section-6.3.3>:
         //
         //   E2)  For the destination address for which the timer expires, set RTO = RTO * 2 ("back
