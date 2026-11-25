@@ -7,9 +7,11 @@
  *   <li>{@link com.github.auties00.sctp.SctpSocket}, the blocking headline API: it owns its
  *       datagram transport (a connected {@code DatagramSocket}, a blocking connected
  *       {@code DatagramChannel}, or any custom {@code ByteChannel} such as a DTLS engine), runs
- *       internal virtual threads (a transport reader, a timer and a transport writer), and is
- *       used through plain blocking calls ({@code receive()}, per-stream sends, streaming
- *       sends, blocking stream resets, {@code suspend(Duration)}/resume);</li>
+ *       internal virtual threads (a transport reader, a timer and a transport writer; no reader
+ *       over a {@code PushPacketTransport}, which pushes its packets in from its own threads),
+ *       and is used through plain blocking calls ({@code receive()}, per-stream sends,
+ *       streaming sends, blocking stream resets, {@code suspend(Duration)}/resume) or with its
+ *       messages handed to a {@code MessageHandler} on the thread that completed them;</li>
  *   <li>{@link com.github.auties00.sctp.SctpChannel}, the thread-less, non-blocking counterpart,
  *       driven by the caller's event loop through {@code process()}, {@code nextTimeout()},
  *       {@code pollEvent()} and {@code pollMessage()}.</li>

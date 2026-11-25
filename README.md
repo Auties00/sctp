@@ -107,6 +107,14 @@ A transport that already holds each received datagram in a buffer of its own (a 
 implements `PacketTransport` and passes it to `SctpSocket.builder(PacketTransport)`: received
 buffers are handed to the socket without the copies a `ByteChannel` read makes.
 
+A transport that already runs a receiving thread implements `PushPacketTransport` instead and
+pushes each datagram into the `PacketReceiver` the socket hands it at start: the socket runs no
+reader, and processes each packet on the pushing thread. When the transport's `send` never waits
+(`sendsWithoutBlocking()`), the acknowledgement a packet causes is written from that same thread,
+and with `socket.startDelivery(handler)` the messages it completes reach the `MessageHandler` there
+too, in order, instead of waiting for `receive()`: a small message then crosses no thread between
+the network and the handler.
+
 When this library should own the transport addressing too, hand the builder a transport factory
 instead and pass the remote address to the terminal:
 
