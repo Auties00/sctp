@@ -2583,8 +2583,11 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
-     * Starts the internal threads, initiates the SCTP handshake and blocks until connected. On
-     * failure the socket is closed before the exception propagates.
+     * Initiates the SCTP handshake, starts the internal threads and blocks until connected. On
+     * failure the socket is closed before the exception propagates. The INIT is queued before
+     * any thread reads a packet, so a peer that also initiates finds the association in
+     * COOKIE-WAIT: a socket still CLOSED would answer the peer's INIT and accept its COOKIE ECHO,
+     * establishing the association before its own initiation, which then found it open.
      *
      * @param timeout how long to wait for the handshake
      * @return this socket, connected
@@ -2597,13 +2600,18 @@ public final class SctpSocket implements AutoCloseable {
             throws IOException, AssociationAbortedException, InterruptedException {
         var remainingNanos = saturatedNanos(timeout);
         try {
-            startThreads();
             var callbacks = new ArrayList<Runnable>();
             lock.lock();
             try {
                 advanceEngineClockLocked();
                 engine.connect();
                 dispatchLocked(callbacks);
+            } finally {
+                lock.unlock();
+            }
+            startThreads();
+            lock.lock();
+            try {
                 while (!connected) {
                     throwIfDeadLocked();
                     if (remainingNanos <= 0) {

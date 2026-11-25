@@ -194,9 +194,20 @@ class SctpSocketHooksTest {
         assertTrue(listening[0].closed);
     }
 
-    @Test
-    @DisplayName("a crossing handshake, data and a shutdown log nothing above DEBUG")
-    void normalAssociationLogsOnlyDebug() throws Exception {
+    /**
+     * A body that may throw anything.
+     */
+    private interface Body {
+        void run() throws Exception;
+    }
+
+    /**
+     * Runs a body while every record the library logs is captured, then fails if any of them is
+     * above DEBUG, naming those records.
+     *
+     * @param body the body to run
+     */
+    private static void assertLogsOnlyDebug(Body body) throws Exception {
         // The library module does not read java.logging, so the test reaches the default
         // System.Logger backend reflectively, after making its module read java.logging
         var logging = ModuleLayer.boot().findModule("java.logging").orElseThrow();
@@ -216,6 +227,27 @@ class SctpSocketHooksTest {
         loggerClass.getMethod("setLevel", levelClass).invoke(logger, all);
         loggerClass.getMethod("addHandler", handlerClass).invoke(logger, handler);
         try {
+            body.run();
+        } finally {
+            handlerClass.getMethod("flush").invoke(handler);
+            loggerClass.getMethod("removeHandler", handlerClass).invoke(logger, handler);
+            loggerClass.getMethod("setLevel", levelClass).invoke(logger, previous);
+        }
+        var text = output.toString(StandardCharsets.UTF_8);
+        var records = Pattern.compile("(?s)<record>.*?</record>").matcher(text).results()
+                .map(match -> match.group()).toList();
+        assertFalse(records.isEmpty(), "the DEBUG records were not captured");
+        var above = records.stream()
+                .filter(record -> !record.contains("<level>FINE</level>") && !record.contains("<level>FINER</level>")
+                        && !record.contains("<level>FINEST</level>"))
+                .toList();
+        assertEquals(List.of(), above);
+    }
+
+    @Test
+    @DisplayName("a crossing handshake, data and a shutdown log nothing above DEBUG")
+    void normalAssociationLogsOnlyDebug() throws Exception {
+        assertLogsOnlyDebug(() -> {
             for (var round = 0; round < 5; round++) {
                 var pipe = PipeEnd.pair();
                 var sockets = crossingPair(pipe, builder(pipe[0], "A"), builder(pipe[1], "Z"));
@@ -226,17 +258,41 @@ class SctpSocketHooksTest {
                 sockets[0].shutdown(TIMEOUT);
                 sockets[1].close();
             }
-        } finally {
-            handlerClass.getMethod("flush").invoke(handler);
-            loggerClass.getMethod("removeHandler", handlerClass).invoke(logger, handler);
-            loggerClass.getMethod("setLevel", levelClass).invoke(logger, previous);
-        }
-        var levels = Pattern.compile("<level>([A-Z]+)</level>").matcher(output.toString(StandardCharsets.UTF_8))
-                .results().map(match -> match.group(1)).toList();
-        assertFalse(levels.isEmpty(), "the DEBUG records were not captured");
-        assertEquals(List.of(), levels.stream()
-                .filter(level -> !level.equals("FINE") && !level.equals("FINER") && !level.equals("FINEST"))
-                .toList());
+        });
+    }
+
+    @Test
+    @DisplayName("a socket whose peer completes the handshake before it initiates its own connects quietly")
+    void lateInitiator() throws Exception {
+        assertLogsOnlyDebug(() -> {
+            var pipe = PipeEnd.pair();
+            var made = new AtomicInteger();
+            // The last thread Z starts holds Z's connect back for long enough that, were Z already
+            // reading, A's INIT, Z's INIT ACK and A's COOKIE ECHO would establish the association
+            // before Z initiates; Z then warned "Called connect on a socket that is not closed"
+            ThreadFactory slow = task -> {
+                var index = made.getAndIncrement();
+                return new Thread(task) {
+                    @Override
+                    public void start() {
+                        super.start();
+                        if (index == 2) {
+                            try {
+                                Thread.sleep(500);
+                            } catch (InterruptedException exception) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+                };
+            };
+            var sockets = crossingPair(pipe, builder(pipe[0], "A"), builder(pipe[1], "Z").threadFactory(slow));
+            assertEquals(3, made.get());
+            sockets[0].selectStream(STREAM).send(BINARY, ByteBuffer.wrap(new byte[100]));
+            assertEquals(100, sockets[1].receive(TIMEOUT).payload().remaining());
+            sockets[0].close();
+            sockets[1].close();
+        });
     }
 
     @Test
