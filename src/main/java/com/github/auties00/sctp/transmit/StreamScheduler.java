@@ -16,25 +16,55 @@ package com.github.auties00.sctp.transmit;
 
 import com.github.auties00.sctp.StreamId;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.function.Predicate;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Keeps track of all active streams and decides which stream that the next data chunk can be sent
  * from, based on the scheduler and stream priorities (if any).
+ *
+ * <p>Every operation costs logarithmic time in the number of active streams: the active streams
+ * are kept in scheduling order in a treap (a binary search tree balanced by random node
+ * priorities) that also keeps, per subtree, the smallest admission cost of its streams, so the
+ * first stream that may start a message under {@link #peek(int, long)} is found by one descent.
+ * The socket produces every chunk under its lock, so a scan of the active streams per chunk would
+ * stall the association's packet processing once thousands of streams hold queued data.
  */
 final class StreamScheduler {
     private final int maxPayloadBytes;
-    private StreamId currentStream; // nullable
+    private ActiveStream currentStream; // nullable
     private long systemVirtualTime;
-    private final List<ActiveStream> activeStreams;
+    private final Map<StreamId, ActiveStream> activeStreams;
+    /**
+     * The streams whose next message has produced a fragment but not its ending fragment, as set
+     * by {@link #setStarted(StreamId, boolean)}; kept for inactive streams too, so a stream that
+     * is reactivated keeps its state.
+     */
+    private final Set<StreamId> startedStreams;
+    /**
+     * The root of the treap of the active streams in scheduling order, or {@code null} when none
+     * is active.
+     */
+    private ActiveStream root;
+    /**
+     * The state of the xorshift generator that draws the treap priorities.
+     */
+    private int seed;
+    /**
+     * The treap nodes visited since creation, for tests that bound the cost of scheduling.
+     */
+    private long steps;
 
     StreamScheduler(int maxPayloadBytes) {
         this.maxPayloadBytes = maxPayloadBytes;
         this.currentStream = null;
         this.systemVirtualTime = 0;
-        this.activeStreams = new ArrayList<>();
+        this.activeStreams = new HashMap<>();
+        this.startedStreams = new HashSet<>();
+        this.root = null;
+        this.seed = 0x2545F491;
     }
 
     /**
@@ -57,16 +87,40 @@ final class StreamScheduler {
             return;
         }
 
-        var activeStream = findStream(streamId);
+        var activeStream = activeStreams.get(streamId);
         if (activeStream == null) {
-            activeStream = new ActiveStream(streamId, systemVirtualTime);
-            activeStreams.add(activeStream);
+            activeStream = new ActiveStream(streamId, systemVirtualTime, nextPriority());
+            activeStream.started = startedStreams.contains(streamId);
+            activeStreams.put(streamId, activeStream);
+        } else {
+            root = remove(root, activeStream);
         }
         activeStream.parameters = useWfq
                 ? new SchedulingParameters.WeightedFairQueuing(priority)
                 : SchedulingParameters.ROUND_ROBIN;
         activeStream.bytesRemaining = bytesRemaining;
         activeStream.scheduleNextChunk(Math.min(activeStream.bytesRemaining, maxPayloadBytes));
+        root = insert(root, activeStream);
+    }
+
+    /**
+     * Records whether the next message of a stream is started: it has produced a fragment but not
+     * its ending fragment. A started stream may always be proposed by {@link #peek(int, long)}.
+     *
+     * @param streamId the stream whose next message started or stopped being started
+     * @param started  whether the message is started
+     */
+    void setStarted(StreamId streamId, boolean started) {
+        var changed = started ? startedStreams.add(streamId) : startedStreams.remove(streamId);
+        if (!changed) {
+            return;
+        }
+        var activeStream = activeStreams.get(streamId);
+        if (activeStream != null) {
+            root = remove(root, activeStream);
+            activeStream.started = started;
+            root = insert(root, activeStream);
+        }
     }
 
     /**
@@ -82,13 +136,28 @@ final class StreamScheduler {
      *         no active stream
      */
     Candidate peek(int maxSize) {
-        var activeStream = currentStream != null ? findStream(currentStream) : null;
-        if (activeStream == null) {
-            for (var stream : activeStreams) {
-                if (activeStream == null || stream.compareTo(activeStream) < 0) {
-                    activeStream = stream;
-                }
-            }
+        return peek(maxSize, Long.MAX_VALUE);
+    }
+
+    /**
+     * Like {@link #peek(int)}, but only proposes a stream that is started (see
+     * {@link #setStarted(StreamId, boolean)}) or whose next message has at most
+     * {@code newMessageAllowance} bytes remaining: the current stream if it is eligible, otherwise
+     * the eligible stream that is next in scheduling order. The other streams keep their
+     * scheduling state and are proposed again once they are eligible.
+     *
+     * @param maxSize             the available space, in bytes
+     * @param newMessageAllowance the most remaining bytes, as last set by
+     *                            {@link #setBytesRemaining(StreamId, int, int, boolean)}, a stream
+     *                            that is not started may have to be proposed;
+     *                            {@link Long#MAX_VALUE} makes every stream eligible
+     * @return the stream to produce from and the number of bytes to produce, or null if no active
+     *         stream is eligible
+     */
+    Candidate peek(int maxSize, long newMessageAllowance) {
+        var activeStream = currentStream;
+        if (activeStream == null || activeStream.admissionCost() > newMessageAllowance) {
+            activeStream = first(newMessageAllowance);
         }
         if (activeStream == null) {
             return null;
@@ -98,34 +167,12 @@ final class StreamScheduler {
     }
 
     /**
-     * Like {@link #peek(int)}, but only proposes a stream that {@code eligible} accepts: the
-     * current stream if it is eligible, otherwise the eligible stream that is next in scheduling
-     * order. The other streams keep their scheduling state and are proposed again once they are
-     * eligible.
+     * Returns whether any stream is active.
      *
-     * @param maxSize  the available space, in bytes
-     * @param eligible accepts the streams that may produce now
-     * @return the stream to produce from and the number of bytes to produce, or null if no active
-     *         stream is eligible
+     * @return true if a call to {@link #peek(int)} would propose a stream
      */
-    Candidate peek(int maxSize, Predicate<StreamId> eligible) {
-        var activeStream = currentStream != null ? findStream(currentStream) : null;
-        if (activeStream != null && !eligible.test(activeStream.streamId)) {
-            activeStream = null;
-        }
-        if (activeStream == null) {
-            for (var stream : activeStreams) {
-                if ((activeStream == null || stream.compareTo(activeStream) < 0)
-                        && eligible.test(stream.streamId)) {
-                    activeStream = stream;
-                }
-            }
-        }
-        if (activeStream == null) {
-            return null;
-        }
-
-        return new Candidate(activeStream.streamId, Math.min(activeStream.bytesRemaining, maxSize));
+    boolean hasActiveStreams() {
+        return root != null;
     }
 
     /**
@@ -138,18 +185,24 @@ final class StreamScheduler {
      * @param bytes    the number of bytes returned by {@link #peek(int)}
      */
     void accept(StreamId streamId, int bytes) {
-        var activeStream = findStream(streamId);
+        var activeStream = activeStreams.get(streamId);
         if (activeStream == null) {
             throw new IllegalStateException("accept called on untracked stream_id");
         }
-        currentStream = streamId;
+        currentStream = activeStream;
 
+        root = remove(root, activeStream);
         systemVirtualTime = activeStream.consumeBytes(bytes, maxPayloadBytes);
 
         if (activeStream.bytesRemaining == 0) {
             // Consumed entire message: reschedule.
-            removeStream(streamId);
+            activeStreams.remove(streamId);
+            currentStream = null;
+            if (activeStreams.isEmpty()) {
+                systemVirtualTime = 0;
+            }
         } else {
+            root = insert(root, activeStream);
             if (activeStream.parameters instanceof SchedulingParameters.WeightedFairQueuing) {
                 // For non-interleaved streams, avoid rescheduling while still sending a message as
                 // it needs to be sent in full. For interleaved messaging, reschedule for every
@@ -159,31 +212,146 @@ final class StreamScheduler {
         }
     }
 
+    /**
+     * Returns the treap nodes the scheduler has visited since it was created.
+     *
+     * @return the number of visited nodes
+     */
+    long steps() {
+        return steps;
+    }
+
     private void removeStream(StreamId streamId) {
-        for (var pos = 0; pos < activeStreams.size(); pos++) {
-            if (activeStreams.get(pos).streamId.equals(streamId)) {
-                // Swap-remove: overwrite with the last element, then remove the last.
-                var last = activeStreams.size() - 1;
-                activeStreams.set(pos, activeStreams.get(last));
-                activeStreams.remove(last);
-                break;
+        var activeStream = activeStreams.remove(streamId);
+        if (activeStream != null) {
+            root = remove(root, activeStream);
+            if (activeStream == currentStream) {
+                currentStream = null;
             }
-        }
-        if (streamId.equals(currentStream)) {
-            currentStream = null;
         }
         if (activeStreams.isEmpty()) {
             systemVirtualTime = 0;
         }
     }
 
-    private ActiveStream findStream(StreamId streamId) {
-        for (var stream : activeStreams) {
-            if (stream.streamId.equals(streamId)) {
-                return stream;
+    private int nextPriority() {
+        var x = seed;
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        seed = x;
+        return x;
+    }
+
+    /**
+     * Returns the first stream in scheduling order whose admission cost is at most
+     * {@code allowance}, or null if there is none.
+     */
+    private ActiveStream first(long allowance) {
+        var node = root;
+        if (node == null || node.minAdmissionCost > allowance) {
+            return null;
+        }
+        while (true) {
+            steps++;
+            if (node.left != null && node.left.minAdmissionCost <= allowance) {
+                node = node.left;
+            } else if (node.admissionCost() <= allowance) {
+                return node;
+            } else {
+                // The subtree reaches the allowance and neither the left subtree nor the node
+                // does, so the right subtree does.
+                node = node.right;
             }
         }
-        return null;
+    }
+
+    /**
+     * Inserts {@code node}, which is not in the tree, into the treap rooted at {@code tree}, and
+     * returns the new root.
+     */
+    private ActiveStream insert(ActiveStream tree, ActiveStream node) {
+        if (tree == null) {
+            node.left = null;
+            node.right = null;
+            node.update();
+            return node;
+        }
+        steps++;
+        if (node.compareTo(tree) < 0) {
+            tree.left = insert(tree.left, node);
+            if (tree.left.priority > tree.priority) {
+                return rotateRight(tree);
+            }
+        } else {
+            tree.right = insert(tree.right, node);
+            if (tree.right.priority > tree.priority) {
+                return rotateLeft(tree);
+            }
+        }
+        tree.update();
+        return tree;
+    }
+
+    /**
+     * Removes {@code node}, which is in the tree with its current scheduling key, from the treap
+     * rooted at {@code tree}, and returns the new root.
+     */
+    private ActiveStream remove(ActiveStream tree, ActiveStream node) {
+        steps++;
+        if (tree == node) {
+            var merged = merge(tree.left, tree.right);
+            tree.left = null;
+            tree.right = null;
+            return merged;
+        }
+        if (node.compareTo(tree) < 0) {
+            tree.left = remove(tree.left, node);
+        } else {
+            tree.right = remove(tree.right, node);
+        }
+        tree.update();
+        return tree;
+    }
+
+    /**
+     * Merges two treaps, every stream of {@code smaller} preceding every stream of
+     * {@code larger}, and returns the root of the result.
+     */
+    private ActiveStream merge(ActiveStream smaller, ActiveStream larger) {
+        if (smaller == null) {
+            return larger;
+        }
+        if (larger == null) {
+            return smaller;
+        }
+        steps++;
+        if (smaller.priority > larger.priority) {
+            smaller.right = merge(smaller.right, larger);
+            smaller.update();
+            return smaller;
+        }
+        larger.left = merge(smaller, larger.left);
+        larger.update();
+        return larger;
+    }
+
+    private static ActiveStream rotateRight(ActiveStream tree) {
+        var pivot = tree.left;
+        tree.left = pivot.right;
+        tree.update();
+        pivot.right = tree;
+        pivot.update();
+        return pivot;
+    }
+
+    private static ActiveStream rotateLeft(ActiveStream tree) {
+        var pivot = tree.right;
+        tree.right = pivot.left;
+        tree.update();
+        pivot.left = tree;
+        pivot.update();
+        return pivot;
     }
 
     /**
@@ -211,6 +379,20 @@ final class StreamScheduler {
 
     private static final class ActiveStream implements Comparable<ActiveStream> {
         final StreamId streamId;
+        /**
+         * The treap priority: a node's is at least its children's.
+         */
+        final int priority;
+        ActiveStream left;
+        ActiveStream right;
+        /**
+         * The smallest admission cost in the subtree rooted at this node.
+         */
+        long minAdmissionCost;
+        /**
+         * Whether the stream's next message is started, which makes it always eligible.
+         */
+        boolean started;
         SchedulingParameters parameters;
         /**
          * The virtual time at which the stream started its current chunk.
@@ -222,12 +404,36 @@ final class StreamScheduler {
         long virtualFinishTime;
         int bytesRemaining;
 
-        ActiveStream(StreamId streamId, long systemVirtualTime) {
+        ActiveStream(StreamId streamId, long systemVirtualTime, int priority) {
             this.streamId = streamId;
+            this.priority = priority;
             this.parameters = SchedulingParameters.ROUND_ROBIN;
             this.virtualStartTime = systemVirtualTime;
             this.virtualFinishTime = 0;
             this.bytesRemaining = 0;
+        }
+
+        /**
+         * Returns the cost {@link #peek(int, long)} compares with its allowance: the lowest value
+         * for a started stream, which is always eligible, and the remaining bytes of the next
+         * message otherwise.
+         */
+        long admissionCost() {
+            return started ? Long.MIN_VALUE : bytesRemaining;
+        }
+
+        /**
+         * Recomputes {@link #minAdmissionCost} from the node and its children.
+         */
+        void update() {
+            var min = admissionCost();
+            if (left != null && left.minAdmissionCost < min) {
+                min = left.minAdmissionCost;
+            }
+            if (right != null && right.minAdmissionCost < min) {
+                min = right.minAdmissionCost;
+            }
+            minAdmissionCost = min;
         }
 
         @Override

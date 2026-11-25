@@ -175,23 +175,20 @@ public final class SendQueue {
     }
 
     /**
-     * Returns whether the head item of a stream may produce its next fragment under the started
-     * message limit of {@link #limitInterleavedMessages(long)}: a started message always may, and a
-     * new message may when no message is started or the started messages and the new one fit in
-     * the limit.
+     * Returns the most bytes a message that is not started may have to produce its first fragment
+     * under the started message limit of {@link #limitInterleavedMessages(long)}: a started message
+     * always may produce, and a new message may when no message is started or the started messages
+     * and the new one fit in the limit. The scheduler compares the allowance with the byte count it
+     * was given ({@link #schedulerBytes(Item)}), which counts an unfinished streaming message with
+     * one byte more than it holds.
      *
-     * @param streamId the stream whose head item is checked
-     * @return true if the stream may produce now
+     * @return the allowance, in bytes, or {@link Long#MAX_VALUE} for no limit
      */
-    private boolean mayProduce(StreamId streamId) {
+    private long newMessageAllowance() {
         if (!enableMessageInterleaving || startedMessages == 0) {
-            return true;
+            return Long.MAX_VALUE;
         }
-        var stream = streams.get(streamId);
-        var item = stream == null ? null : stream.items.peekFirst();
-        return item == null
-                || item.startedBytes != 0
-                || startedMessageBytes + item.remainingSize <= startedMessageBudget;
+        return startedMessageBudget - startedMessageBytes;
     }
 
     /**
@@ -203,6 +200,7 @@ public final class SendQueue {
         item.startedBytes = Math.max(1, (long) item.remainingOffset + item.remainingSize);
         startedMessageBytes += item.startedBytes;
         startedMessages++;
+        scheduler.setStarted(item.message.streamId(), true);
     }
 
     /**
@@ -216,6 +214,7 @@ public final class SendQueue {
             startedMessageBytes -= item.startedBytes;
             startedMessages--;
             item.startedBytes = 0;
+            scheduler.setStarted(item.message.streamId(), false);
         }
     }
 
@@ -250,12 +249,9 @@ public final class SendQueue {
 
     private StreamScheduler.Candidate getStreamToProduceFrom(SocketTime now, int maxSize) {
         while (true) {
-            var peeked = scheduler.peek(maxSize);
-            if (peeked != null && !mayProduce(peeked.streamId())) {
-                // The scheduler proposes a new message while the started messages fill the limit:
-                // produce from a started message, or from a new one that fits, instead.
-                peeked = scheduler.peek(maxSize, this::mayProduce);
-            }
+            // While the started messages fill the limit, the scheduler proposes a started message
+            // or a new one that fits.
+            var peeked = scheduler.peek(maxSize, newMessageAllowance());
             if (peeked == null) {
                 return null;
             }
@@ -340,12 +336,22 @@ public final class SendQueue {
     }
 
     /**
+     * Returns the work the stream scheduler has done since the queue was created, in streams it
+     * visited, so tests can bound the cost of scheduling a chunk.
+     *
+     * @return the number of streams the scheduler visited
+     */
+    long schedulerSteps() {
+        return scheduler.steps();
+    }
+
+    /**
      * Returns whether there is data that could be produced.
      *
      * @return true if a call to {@link #produce(SocketTime, int)} could return data
      */
     public boolean hasDataToSend() {
-        return scheduler.peek(Integer.MAX_VALUE) != null;
+        return scheduler.hasActiveStreams();
     }
 
     private OutgoingStream makeStream(StreamId streamId, int priority, int lowThreshold) {
