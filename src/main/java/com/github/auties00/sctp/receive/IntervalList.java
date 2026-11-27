@@ -105,6 +105,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
             left.end = right.end;
             left.hasEnd = right.hasEnd;
             left.bytes += data.payloadLength() + right.bytes;
+            left.charge += ReassemblyQueue.charge(data.payloadLength()) + right.charge;
             left.payload.addLast(data);
             left.payload.addAll(right.payload);
             return left;
@@ -112,6 +113,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
             left.end = key;
             left.hasEnd = data.isEnd();
             left.bytes += data.payloadLength();
+            left.charge += ReassemblyQueue.charge(data.payloadLength());
             left.payload.addLast(data);
             return left;
         } else if (extendRight) {
@@ -124,6 +126,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
                 right.ppid = data.ppid();
             }
             right.bytes += data.payloadLength();
+            right.charge += ReassemblyQueue.charge(data.payloadLength());
             right.payload.addFirst(data);
             intervals.put(key, right);
             return right;
@@ -176,7 +179,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
      * Retains only the intervals specified by the predicate.
      *
      * @param predicate returns true for the intervals to keep
-     * @return the total number of bytes (payload size) that were removed
+     * @return the queue charge of the removed intervals (see {@link Interval#charge})
      */
     int retain(Predicate<Interval<K>> predicate) {
         var bytesRemoved = 0;
@@ -184,9 +187,7 @@ final class IntervalList<K extends ReassemblyKey<K>> {
         while (iterator.hasNext()) {
             var interval = iterator.next();
             if (!predicate.test(interval)) {
-                for (var part : interval.payload) {
-                    bytesRemoved += part.payloadLength();
-                }
+                bytesRemoved += interval.charge;
                 iterator.remove();
             }
         }

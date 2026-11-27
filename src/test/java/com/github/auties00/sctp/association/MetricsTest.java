@@ -87,8 +87,8 @@ class MetricsTest {
 
         metrics = socketA.metrics().orElseThrow();
         // The reassembled message is still in the socket, and not consumed, so the receiver window
-        // size doesn't recover to its initial value.
-        assertEquals(initialARwnd - payloadSize, metrics.peerReceiverWindowBytes());
+        // size doesn't recover to its initial value; a message this small is charged the minimum.
+        assertEquals(initialARwnd - ReassemblyQueue.MIN_ENTRY_CHARGE_BYTES, metrics.peerReceiverWindowBytes());
         assertEquals(0, metrics.unacknowledgedDataCount());
         assertEquals(3, metrics.sentPackets());
         assertEquals(3, metrics.receivedPackets());

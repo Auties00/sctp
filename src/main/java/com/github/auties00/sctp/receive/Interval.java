@@ -65,6 +65,12 @@ final class Interval<K extends ReassemblyKey<K>> {
     long bytes;
 
     /**
+     * What the fragments in this interval are charged in the reassembly queue, the sum of
+     * {@link ReassemblyQueue#charge(int)} over them.
+     */
+    int charge;
+
+    /**
      * The fragments that make up this interval, in order; each references its user data without a
      * copy.
      */
@@ -89,6 +95,7 @@ final class Interval<K extends ReassemblyKey<K>> {
         this.payload = new ArrayDeque<>();
         this.payload.addLast(payload);
         this.bytes = payload.payloadLength();
+        this.charge = ReassemblyQueue.charge(payload.payloadLength());
     }
 
     /**

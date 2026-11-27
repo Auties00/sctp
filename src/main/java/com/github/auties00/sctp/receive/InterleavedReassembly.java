@@ -225,7 +225,7 @@ final class InterleavedReassembly implements ReassemblyStrategy {
          * expected one.
          *
          * @param onReassembled called for every assembled message
-         * @return the number of assembled bytes
+         * @return the queue charge of the fragments of the assembled messages
          */
         private int tryAssembleNext(Consumer<Message> onReassembled) {
             var assembledBytes = 0;
@@ -234,9 +234,9 @@ final class InterleavedReassembly implements ReassemblyStrategy {
             while ((interval = intervals
                     .popFrontIfCompleteAnd(i -> i.start.mid().equals(nextMid))) != null) {
                 var ppid = interval.ppid;
+                assembledBytes += interval.charge;
                 var payload = interval.collectPayload();
 
-                assembledBytes += payload.remaining();
                 onReassembled.accept(new Message(streamId, ppid,
                         payload));
                 nextMid = nextMid.plus(1);
@@ -270,7 +270,7 @@ final class InterleavedReassembly implements ReassemblyStrategy {
             }
 
             var key = new InterleavedKey(data.mid(), data.fsn());
-            var queuedBytes = data.payloadLength();
+            var queuedBytes = ReassemblyQueue.charge(data.payloadLength());
             intervals.add(key, data);
             var assembled = tryAssembleNext(onReassembled);
             return queuedBytes - assembled;
@@ -307,18 +307,18 @@ final class InterleavedReassembly implements ReassemblyStrategy {
             }
 
             var key = new InterleavedKey(data.mid(), data.fsn());
-            var queuedBytes = data.payloadLength();
+            var queuedBytes = ReassemblyQueue.charge(data.payloadLength());
             var added = intervals.add(key, data);
 
             var interval = intervals.popIfComplete(added);
             if (interval != null) {
                 var ppid = interval.ppid;
+                var releasedBytes = interval.charge;
                 var payload = interval.collectPayload();
-                var totalPayloadLength = payload.remaining();
 
                 onReassembled.accept(new Message(streamId, ppid,
                         payload));
-                return queuedBytes - totalPayloadLength;
+                return queuedBytes - releasedBytes;
             } else {
                 return queuedBytes;
             }

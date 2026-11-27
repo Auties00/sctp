@@ -26,6 +26,10 @@ import com.github.auties00.sctp.sequence.StreamKey;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.packet.DataFragment;
 import com.github.auties00.sctp.packet.SkippedStream;
+import com.github.auties00.sctp.packet.ChunkParseException;
+import com.github.auties00.sctp.packet.chunk.DataChunk;
+import com.github.auties00.sctp.packet.chunk.IDataChunk;
+import com.github.auties00.sctp.packet.chunk.RawChunk;
 import com.github.auties00.sctp.support.DataSequencer;
 import org.junit.jupiter.api.Test;
 
@@ -40,9 +44,18 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 class ReassemblyQueueTest {
     private static final int MAX_SIZE = 1000;
+
+    /**
+     * Returns what the queue charges for {@code entries} fragments or messages of fewer than
+     * {@link ReassemblyQueue#MIN_ENTRY_CHARGE_BYTES} bytes each.
+     */
+    private static int small(int entries) {
+        return entries * ReassemblyQueue.MIN_ENTRY_CHARGE_BYTES;
+    }
 
     private static byte[] bytes(String payload) {
         return payload.getBytes(StandardCharsets.US_ASCII);
@@ -191,7 +204,7 @@ class ReassemblyQueueTest {
                                 true));
             }
             assertEquals(4, q.messagesReadyCount());
-            assertEquals(4 * 4, q.queuedBytes());
+            assertEquals(small(4), q.queuedBytes());
             assertNoPartialMessageInQueue(q);
         }
     }
@@ -207,17 +220,17 @@ class ReassemblyQueueTest {
         q.add(new TransmissionSequenceNumber(15), seq.ordered(bytes("f"), ""));
         q.add(new TransmissionSequenceNumber(16), seq.ordered(bytes("g"), ""));
         q.add(new TransmissionSequenceNumber(17), seq.ordered(bytes("h"), ""));
-        assertEquals(7, q.queuedBytes());
+        assertEquals(small(7), q.queuedBytes());
 
         // lost and retransmitted
         q.add(new TransmissionSequenceNumber(11), seq.ordered(bytes("b"), ""));
         q.add(new TransmissionSequenceNumber(18), seq.ordered(bytes("i"), ""));
         q.add(new TransmissionSequenceNumber(19), seq.ordered(bytes("j"), ""));
-        assertEquals(10, q.queuedBytes());
+        assertEquals(small(10), q.queuedBytes());
         assertEquals(0, q.messagesReadyCount());
 
         q.add(new TransmissionSequenceNumber(20), seq.ordered(bytes("klmnop"), "E"));
-        assertEquals(16, q.queuedBytes());
+        assertEquals(small(1), q.queuedBytes());
         assertEquals(1, q.messagesReadyCount());
         assertNoPartialMessageInQueue(q);
     }
@@ -233,14 +246,14 @@ class ReassemblyQueueTest {
         q.add(new TransmissionSequenceNumber(14), seq.unordered(bytes("e"), "B"));
         q.add(new TransmissionSequenceNumber(15), seq.unordered(bytes("f"), ""));
         q.add(new TransmissionSequenceNumber(17), seq.unordered(bytes("h"), "E"));
-        assertEquals(6, q.queuedBytes());
+        assertEquals(small(6), q.queuedBytes());
         assertEquals(0, q.messagesReadyCount());
 
         q.handleForwardTsn(new TransmissionSequenceNumber(13), List.of());
-        assertEquals(3, q.queuedBytes());
+        assertEquals(small(3), q.queuedBytes());
 
         q.add(new TransmissionSequenceNumber(16), seq.unordered(bytes("g"), ""));
-        assertEquals(4, q.queuedBytes());
+        assertEquals(small(1), q.queuedBytes());
         assertEquals(1, q.messagesReadyCount());
         assertNoPartialMessageInQueue(q);
     }
@@ -257,12 +270,12 @@ class ReassemblyQueueTest {
         q.add(new TransmissionSequenceNumber(15), seq.ordered(bytes("f"), ""));
         q.add(new TransmissionSequenceNumber(16), seq.ordered(bytes("g"), ""));
         q.add(new TransmissionSequenceNumber(17), seq.ordered(bytes("h"), "E"));
-        assertEquals(7, q.queuedBytes());
+        assertEquals(small(7), q.queuedBytes());
         assertEquals(0, q.messagesReadyCount());
 
         q.handleForwardTsn(new TransmissionSequenceNumber(13),
                 List.of(new SkippedStream.ForwardTsn(new StreamId(1), new StreamSequenceNumber(0))));
-        assertEquals(4, q.queuedBytes());
+        assertEquals(small(1), q.queuedBytes());
         assertEquals(1, q.messagesReadyCount());
         assertNoPartialMessageInQueue(q);
     }
@@ -336,14 +349,14 @@ class ReassemblyQueueTest {
         var s2 = new DataSequencer(new StreamId(2));
         q.add(new TransmissionSequenceNumber(10), s1.ordered(bytes("abcd"), "B"));
         q.add(new TransmissionSequenceNumber(11), s2.ordered(bytes("ijkl"), "B"));
-        assertEquals(8, q.queuedBytes());
+        assertEquals(small(2), q.queuedBytes());
         q.add(new TransmissionSequenceNumber(12), s1.ordered(bytes("efgh"), "E"));
 
         var message = q.nextMessage();
         assertNotNull(message);
         assertEquals(new StreamId(1), message.streamId());
         assertArrayEquals(bytes("abcdefgh"), toArray(message.payload()));
-        assertEquals(4, q.queuedBytes());
+        assertEquals(small(1), q.queuedBytes());
 
         q.add(new TransmissionSequenceNumber(13), s2.ordered(bytes("mnop"), "E"));
 
@@ -402,7 +415,7 @@ class ReassemblyQueueTest {
         q.add(new TransmissionSequenceNumber(17), s1.ordered(bytes("g"), ""));
         q.add(new TransmissionSequenceNumber(18), s1.ordered(bytes("h"), "E"));
 
-        assertEquals(7, q.queuedBytes());
+        assertEquals(small(7), q.queuedBytes());
         q.handleForwardTsn(new TransmissionSequenceNumber(13),
                 List.of(new SkippedStream.IForwardTsn(
                         StreamKey.ordered(new StreamId(1)), new MessageId(0))));
@@ -436,5 +449,94 @@ class ReassemblyQueueTest {
         // the earlier value.
         q.resetStreamsAndLeaveDeferredReset(List.of(new StreamId(1)));
         assertEquals(0, q.queuedBytes());
+    }
+
+    @Test
+    void deferredDataIsReleasedWhenReplayed() {
+        var q = makeTraditionalQueue();
+        var seq = new DataSequencer(new StreamId(1));
+
+        q.enterDeferredReset(new TransmissionSequenceNumber(12), List.of(new StreamId(1)));
+        q.add(new TransmissionSequenceNumber(14), seq.ordered(bytes("abcd"), "BE"));
+        assertEquals(small(1), q.queuedBytes());
+        assertEquals(0, q.messagesReadyCount());
+
+        // The replayed chunk is charged again as it is queued, so its deferred charge must go.
+        q.resetStreamsAndLeaveDeferredReset(List.of(new StreamId(1)));
+        assertEquals(1, q.messagesReadyCount());
+        assertEquals(small(1), q.queuedBytes());
+        assertNotNull(q.nextMessage());
+        assertEquals(0, q.queuedBytes());
+    }
+
+    @Test
+    void oneByteDataFragmentsFillTheQueueNearItsSize() throws ChunkParseException {
+        assertOneByteFragmentsFillTheQueueNearItsSize(false);
+    }
+
+    @Test
+    void oneByteIDataFragmentsFillTheQueueNearItsSize() throws ChunkParseException {
+        assertOneByteFragmentsFillTheQueueNearItsSize(true);
+    }
+
+    /**
+     * Feeds a queue one-byte fragments of messages that never end, parsed from packets as the
+     * association parses them, with contiguous TSNs (so the cumulative ack always advances and
+     * nothing but the queue size stops them), until the queue reports full. Each such fragment
+     * keeps about 188 bytes of heap alive (measured with the same parse and queue), so the queue
+     * must report full after about its size in heap, not after its size in fragments.
+     */
+    private static void assertOneByteFragmentsFillTheQueueNearItsSize(boolean interleaved)
+            throws ChunkParseException {
+        var size = 1 << 20;
+        var heapPerFragment = 188;
+        var perMessage = 200_000;
+        var q = new ReassemblyQueue(size, 256 * 1024, interleaved);
+        var datagram = new byte[1200];
+        var offset = 0;
+        var fragments = 0;
+        while (!q.isFull()) {
+            if (fragments >= size) {
+                fail("the queue took " + fragments + " one-byte fragments (about "
+                        + (long) fragments * heapPerFragment / (1 << 20) + " MiB of heap) without filling up");
+            }
+            if (offset + 20 > datagram.length) {
+                datagram = new byte[datagram.length];
+                offset = 0;
+            }
+            var tsn = fragments + 1;
+            var begin = fragments % perMessage == 0;
+            var stream = 1 + fragments / perMessage;
+            var v = offset + 4;
+            writeU32(datagram, v, tsn);
+            datagram[v + 4] = (byte) (stream >>> 8);
+            datagram[v + 5] = (byte) stream;
+            if (interleaved) {
+                // MID 0 of the stream; the PPID (B) or the FSN (otherwise).
+                writeU32(datagram, v + 12, begin ? 53 : fragments % perMessage);
+                datagram[v + 16] = 'x';
+                var data = IDataChunk.parse(new RawChunk(IDataChunk.TYPE, begin ? 2 : 0, datagram, v, 17, true));
+                q.add(data.tsn(), data.data());
+                offset += 24;
+            } else {
+                writeU32(datagram, v + 8, 53);
+                datagram[v + 12] = 'x';
+                var data = DataChunk.parse(new RawChunk(DataChunk.TYPE, begin ? 2 : 0, datagram, v, 13, true));
+                q.add(data.tsn(), data.data());
+                offset += 20;
+            }
+            fragments++;
+        }
+        assertTrue((long) fragments * heapPerFragment <= size + size / 4,
+                fragments + " one-byte fragments fill a queue of " + size + " bytes");
+        assertTrue(q.remainingBytes() < 0);
+        assertEquals(0, q.messagesReadyCount());
+    }
+
+    private static void writeU32(byte[] target, int offset, int value) {
+        target[offset] = (byte) (value >>> 24);
+        target[offset + 1] = (byte) (value >>> 16);
+        target[offset + 2] = (byte) (value >>> 8);
+        target[offset + 3] = (byte) value;
     }
 }

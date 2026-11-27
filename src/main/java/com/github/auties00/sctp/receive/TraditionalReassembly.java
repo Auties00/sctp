@@ -194,19 +194,19 @@ final class TraditionalReassembly implements ReassemblyStrategy {
                 return 0;
             }
             var key = new TraditionalKey(new StreamSequenceNumber(0), tsn);
-            var queuedBytes = data.payloadLength();
+            var queuedBytes = ReassemblyQueue.charge(data.payloadLength());
             var added = intervals.add(key, data);
 
             var interval = intervals.popIfComplete(added);
             if (interval != null) {
                 var streamId = this.streamId;
                 var ppid = interval.ppid;
+                var releasedBytes = interval.charge;
                 var payload = interval.collectPayload();
-                var totalPayloadLen = payload.remaining();
 
                 onReassembled.accept(new Message(streamId, ppid,
                         payload));
-                return queuedBytes - totalPayloadLen;
+                return queuedBytes - releasedBytes;
             } else {
                 return queuedBytes;
             }
@@ -301,7 +301,7 @@ final class TraditionalReassembly implements ReassemblyStrategy {
          * SSN order.
          *
          * @param onReassembled called for every delivered message
-         * @return the total number of payload bytes delivered
+         * @return the queue charge of the fragments of the delivered messages
          */
         private int tryToAssembleMessages(Consumer<Message> onReassembled) {
             var assembledBytes = 0;
@@ -311,9 +311,9 @@ final class TraditionalReassembly implements ReassemblyStrategy {
                     != null) {
                 var streamId = this.streamId;
                 var ppid = interval.ppid;
+                assembledBytes += interval.charge;
                 var payload = interval.collectPayload();
 
-                assembledBytes += payload.remaining();
                 onReassembled.accept(new Message(streamId, ppid,
                         payload));
                 nextSsn = nextSsn.plus(1);
@@ -347,7 +347,7 @@ final class TraditionalReassembly implements ReassemblyStrategy {
             }
 
             var key = new TraditionalKey(data.ssn(), tsn);
-            var queuedBytes = data.payloadLength();
+            var queuedBytes = ReassemblyQueue.charge(data.payloadLength());
             intervals.add(key, data);
             var assembled = tryToAssembleMessages(onReassembled);
             return queuedBytes - assembled;

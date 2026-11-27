@@ -234,6 +234,6 @@ class IntervalListTest {
 
         assertEquals(1, list.intervals().size());
         assertEquals(new TestKey(new TransmissionSequenceNumber(10)), list.intervals().get(0).start);
-        assertEquals(4, removedBytes);
+        assertEquals(2 * ReassemblyQueue.MIN_ENTRY_CHARGE_BYTES, removedBytes);
     }
 }

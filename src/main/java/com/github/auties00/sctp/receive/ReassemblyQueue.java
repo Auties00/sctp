@@ -40,7 +40,13 @@ import java.util.function.Consumer;
  * <p>The queue is byte-limited: {@link #queuedBytes()} tracks the memory used by both unassembled
  * fragments and assembled-but-not-yet-retrieved messages, and is compared against the maximum
  * size ({@link #isFull()}) and against a watermark at {@link #HIGH_WATERMARK_FRACTION} of the
- * maximum size ({@link #isAboveWatermark()}, {@link #remainingBytes()}).
+ * maximum size ({@link #isAboveWatermark()}, {@link #remainingBytes()}, and through it the
+ * advertised receiver window). Each fragment and each message is charged its user data, but at
+ * least {@link #MIN_ENTRY_CHARGE_BYTES}, which covers the heap a queued entry costs beyond its data:
+ * counting user data alone would let a peer that sends one-byte fragments hold about 190 times the
+ * configured size, while a charge of at least the minimum keeps the heap of any fragment size within
+ * about twice the size, and a sender whose fragments carry at least the minimum is charged exactly
+ * its user data.
  *
  * <p>While an incoming stream reset is deferred (RFC 6525; the sender's outgoing stream reset
  * request refers to a TSN that hasn't been fully received yet), operations on the affected
@@ -54,6 +60,15 @@ public final class ReassemblyQueue {
      * float arithmetic.
      */
     public static final float HIGH_WATERMARK_FRACTION = 0.9f;
+
+    /**
+     * The least number of bytes a queued fragment or assembled message is charged, whatever its
+     * user data: a parsed one-byte fragment and its queue entry keep about 190 bytes of heap alive
+     * (the chunk, its fragment, its sequence numbers and stream key, the deque slot, the copied
+     * payload array), so an entry of this many bytes of user data costs at most about twice its
+     * charge, and a larger one less.
+     */
+    public static final int MIN_ENTRY_CHARGE_BYTES = 256;
 
     /**
      * An operation deferred while a stream reset is deferred, to be replayed when the reset is
@@ -173,8 +188,9 @@ public final class ReassemblyQueue {
         this.reassembledMessages = new ArrayDeque<>();
         this.onReassembled = message -> {
             rxMessagesCount += 1;
-            queuedBytes += message.payload().remaining();
-            readyBytes += message.payload().remaining();
+            var charge = charge(message.payload().remaining());
+            queuedBytes += charge;
+            readyBytes += charge;
             reassembledMessages.addLast(message);
         };
     }
@@ -199,9 +215,21 @@ public final class ReassemblyQueue {
         if (message == null) {
             return null;
         }
-        queuedBytes -= message.payload().remaining();
-        readyBytes -= message.payload().remaining();
+        var charge = charge(message.payload().remaining());
+        queuedBytes -= charge;
+        readyBytes -= charge;
         return message;
+    }
+
+    /**
+     * Returns what an entry holding {@code payloadLength} bytes of user data is charged in the
+     * queue: the data, but at least {@link #MIN_ENTRY_CHARGE_BYTES}.
+     *
+     * @param payloadLength the user data of the fragment or message, in bytes
+     * @return the charge, in bytes
+     */
+    static int charge(int payloadLength) {
+        return Math.max(payloadLength, MIN_ENTRY_CHARGE_BYTES);
     }
 
     /**
@@ -229,7 +257,7 @@ public final class ReassemblyQueue {
         if (deferredResetStreams != null) {
             if (tsn.compareTo(deferredResetStreams.senderLastAssignedTsn()) > 0
                     && deferredResetStreams.streams().contains(data.streamKey().id())) {
-                queuedBytes += data.payloadLength();
+                queuedBytes += charge(data.payloadLength());
                 deferredResetStreams.deferredOperations()
                         .add(new DeferredOperation.Data(tsn, data));
                 return;
@@ -268,7 +296,8 @@ public final class ReassemblyQueue {
 
     /**
      * Returns the number of bytes this queue currently holds, counting both unassembled fragments
-     * and assembled-but-not-yet-retrieved messages.
+     * and assembled-but-not-yet-retrieved messages, each charged its user data but at
+     * least {@link #MIN_ENTRY_CHARGE_BYTES}.
      *
      * @return the number of queued bytes
      */
@@ -382,7 +411,10 @@ public final class ReassemblyQueue {
             deferredResetStreams = null;
             for (var operation : deferred.deferredOperations()) {
                 switch (operation) {
-                    case DeferredOperation.Data(TransmissionSequenceNumber tsn, DataFragment data) -> add(tsn, data);
+                    case DeferredOperation.Data(TransmissionSequenceNumber tsn, DataFragment data) -> {
+                        queuedBytes -= charge(data.payloadLength());
+                        add(tsn, data);
+                    }
                     case DeferredOperation.ForwardTsn(TransmissionSequenceNumber tsn, List<? extends SkippedStream> skipped) -> {
                         queuedBytes -= forwardTsnCost(skipped.size());
                         handleForwardTsn(tsn, skipped);
