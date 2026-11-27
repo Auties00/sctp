@@ -15,6 +15,7 @@
 package com.github.auties00.sctp;
 
 import com.github.auties00.sctp.exception.AssociationAbortedException;
+import com.github.auties00.sctp.exception.SctpException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -425,6 +426,49 @@ class SctpSocketPushTransportTest {
         assertEquals(ErrorKind.NOT_CONNECTED, ended.ends.getFirst().kind());
         assertTrue(second[1].closed, "the socket released its failed transport");
         pair[0].close();
+    }
+
+    @Test
+    @DisplayName("ends both sockets of a synchronous pipe when each sees the abort while its peer writes into it")
+    void crossingAbortsDoNotDeadlock() throws Exception {
+        // The receiver of an oversized message aborts on the thread that delivered it, which holds the
+        // sender's write lock, while its own writer delivers the ABORT into the sender, which also ends
+        var failure = new AtomicReference<Throwable>();
+        var workers = new java.util.ArrayList<Thread>();
+        for (var worker = 0; worker < 8; worker++) {
+            workers.add(Thread.ofPlatform().start(() -> {
+                try {
+                    for (var round = 0; round < 25; round++) {
+                        var pipe = SyncPipe.pair(true);
+                        var sockets = crossingPair(builder(pipe[0], "A"),
+                                builder(pipe[1], "Z").maxReceivedMessageSize(1000));
+                        var sender = new Recorder();
+                        var receiver = new Recorder();
+                        try {
+                            sockets[0].startDelivery(sender);
+                            sockets[1].startDelivery(receiver);
+                            try {
+                                sockets[0].selectStream(STREAM).send(BINARY, ByteBuffer.allocate(4000));
+                            } catch (SctpException _) {
+                                // The abort may end the association before the send returns
+                            }
+                            assertTrue(receiver.ended.await(10, TimeUnit.SECONDS), "the receiver aborted");
+                            assertTrue(sender.ended.await(10, TimeUnit.SECONDS), "the sender saw the abort");
+                        } finally {
+                            sockets[0].close();
+                            sockets[1].close();
+                        }
+                    }
+                } catch (Throwable throwable) {
+                    failure.compareAndSet(null, throwable);
+                }
+            }));
+        }
+        for (var worker : workers) {
+            worker.join(Duration.ofSeconds(50));
+            assertFalse(worker.isAlive(), "the sockets deadlocked");
+        }
+        assertNull(failure.get());
     }
 
     @Test

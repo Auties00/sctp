@@ -204,6 +204,13 @@ public final class SctpSocket implements AutoCloseable {
     private final ReentrantLock writeLock;
 
     /**
+     * Whether the association died while another thread held {@link #writeLock}, so that thread
+     * closes the transport once it has written the queued packets (the ABORT among them) and
+     * released the lock.
+     */
+    private volatile boolean releaseTransportAfterWrites;
+
+    /**
      * Whether the transport sends without blocking, so the threads that generate packets write
      * them themselves once they release {@link #lock}, instead of waking the writer thread.
      */
@@ -3027,10 +3034,7 @@ public final class SctpSocket implements AutoCloseable {
                         // the transport (and with it the parked reader thread) right away
                         // instead of leaking both until the user gets around to close(), once
                         // the ABORT the engine queued with the event is written
-                        callbacks.add(() -> {
-                            flushWrites();
-                            closeTransportQuietly();
-                        });
+                        callbacks.add(this::releaseTransportAfterWrites);
                     }
                 }
                 case SocketEvent.ConnectionRestarted() -> LOGGER.log(
@@ -3172,6 +3176,9 @@ public final class SctpSocket implements AutoCloseable {
             } finally {
                 writeLock.unlock();
             }
+            if (releaseTransportAfterWrites) {
+                closeTransportQuietly();
+            }
             if (failed) {
                 break;
             }
@@ -3186,6 +3193,30 @@ public final class SctpSocket implements AutoCloseable {
             wait = false;
         }
         deliverReady();
+    }
+
+    /**
+     * Writes the queued packets, the ABORT of a dead association among them, then closes the
+     * transport, without waiting for {@link #writeLock}: this runs on the thread that saw the
+     * association die, which may be handling a packet a synchronous transport delivered from
+     * inside the peer socket's write, while this socket's writer is itself delivering into the
+     * peer and waiting there in the same way. When another thread holds the lock, that thread
+     * writes the packets and closes the transport once it released the lock.
+     */
+    private void releaseTransportAfterWrites() {
+        releaseTransportAfterWrites = true;
+        // The holder checks the flag after it releases the lock, so either it sees the flag or
+        // this thread takes the lock it released; a write further up this thread's own stack is
+        // such a holder
+        if (writeLock.isHeldByCurrentThread() || !writeLock.tryLock()) {
+            return;
+        }
+        try {
+            writeQueuedLocked();
+        } finally {
+            writeLock.unlock();
+        }
+        closeTransportQuietly();
     }
 
     /**
