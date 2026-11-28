@@ -103,6 +103,7 @@ class SctpSocketPushTransportTest {
             if (target.closed || other == null) {
                 return;
             }
+            recordChunks(packet);
             var copy = new byte[packet.remaining()];
             packet.get(copy);
             var outer = pushing.add(Thread.currentThread());
@@ -118,6 +119,25 @@ class SctpSocketPushTransportTest {
         @Override
         public void close() {
             closed = true;
+        }
+
+        /**
+         * Whether a packet with an ABORT chunk (type 6) was handed to the peer.
+         */
+        volatile boolean sentAbort;
+
+        private void recordChunks(ByteBuffer packet) {
+            var offset = packet.position() + 12;
+            while (offset + 4 <= packet.limit()) {
+                if (packet.get(offset) == 6) {
+                    sentAbort = true;
+                }
+                var length = packet.getShort(offset + 2) & 0xFFFF;
+                if (length < 4) {
+                    return;
+                }
+                offset += (length + 3) & ~3;
+            }
         }
     }
 
@@ -469,6 +489,53 @@ class SctpSocketPushTransportTest {
             assertFalse(worker.isAlive(), "the sockets deadlocked");
         }
         assertNull(failure.get());
+    }
+
+    @Test
+    @DisplayName("writes an ABORT queued by another thread just after a flusher drained the queue before it releases the transport")
+    void abortQueuedAfterLastPollIsWritten() throws Exception {
+        var pipe = SyncPipe.pair(true);
+        var sockets = crossingPair(builder(pipe[0], "A"), builder(pipe[1], "Z").maxReceivedMessageSize(1000));
+        var receiver = new Recorder();
+        sockets[1].startDelivery(receiver);
+        sockets[0].startDelivery(new Recorder());
+        var flusher = Thread.currentThread();
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var aborter = new AtomicReference<Thread>();
+        // While this thread still holds the write lock of Z after its last empty poll, A sends Z an
+        // oversized message on another thread, so Z aborts there and queues its ABORT
+        sockets[1].writesDrainedHook = () -> {
+            if (Thread.currentThread() != flusher || !armed.compareAndSet(true, false)) {
+                return;
+            }
+            var thread = Thread.ofPlatform().start(() -> {
+                try {
+                    sockets[0].selectStream(STREAM).send(BINARY, ByteBuffer.allocate(4000));
+                } catch (SctpException _) {
+                    // The abort may end the association before the send returns
+                } catch (InterruptedException _) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            aborter.set(thread);
+            try {
+                thread.join(TIMEOUT);
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        try {
+            sockets[1].selectStream(STREAM).send(BINARY, payload(1));
+            assertFalse(armed.get(), "the flusher drained the queue");
+            assertFalse(aborter.get().isAlive(), "the aborting thread returned");
+            assertTrue(receiver.ended.await(10, TimeUnit.SECONDS), "Z aborted");
+            assertTrue(pipe[1].closed, "Z released its transport");
+            assertTrue(pipe[1].sentAbort, "Z wrote its ABORT before releasing the transport");
+        } finally {
+            sockets[1].writesDrainedHook = null;
+            sockets[0].close();
+            sockets[1].close();
+        }
     }
 
     @Test

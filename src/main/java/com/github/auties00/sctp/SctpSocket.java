@@ -204,11 +204,20 @@ public final class SctpSocket implements AutoCloseable {
     private final ReentrantLock writeLock;
 
     /**
-     * Whether the association died while another thread held {@link #writeLock}, so that thread
-     * closes the transport once it has written the queued packets (the ABORT among them) and
-     * released the lock.
+     * Whether the association died and the transport is to be closed once the packets queued
+     * with its death (the ABORT among them) are written. Only a thread holding
+     * {@link #writeLock} that has drained the queue after seeing the flag closes the transport, so
+     * a packet queued before the flag was set is always written first, whichever thread was
+     * flushing when it was queued.
      */
     private volatile boolean releaseTransportAfterWrites;
+
+    /**
+     * Test seam run by a flusher once it found the queue empty and before it releases
+     * {@link #writeLock}, the window where another thread may queue a packet the flusher no longer
+     * sees; {@code null} outside tests.
+     */
+    volatile Runnable writesDrainedHook;
 
     /**
      * Whether the transport sends without blocking, so the threads that generate packets write
@@ -3173,11 +3182,21 @@ public final class SctpSocket implements AutoCloseable {
             }
             try {
                 failed = !writeQueuedLocked();
+                var hook = writesDrainedHook;
+                if (hook != null) {
+                    hook.run();
+                }
             } finally {
                 writeLock.unlock();
             }
             if (releaseTransportAfterWrites) {
-                closeTransportQuietly();
+                // The flag may have been set after this thread's last poll, with its packets
+                // still queued: drain them again before closing, or leave both to the holder
+                failed |= !writeQueuedAndReleaseTransport();
+                if (failed) {
+                    break;
+                }
+                return;
             }
             if (failed) {
                 break;
@@ -3208,15 +3227,33 @@ public final class SctpSocket implements AutoCloseable {
         // The holder checks the flag after it releases the lock, so either it sees the flag or
         // this thread takes the lock it released; a write further up this thread's own stack is
         // such a holder
-        if (writeLock.isHeldByCurrentThread() || !writeLock.tryLock()) {
+        if (writeLock.isHeldByCurrentThread()) {
             return;
         }
+        writeQueuedAndReleaseTransport();
+    }
+
+    /**
+     * Once {@link #releaseTransportAfterWrites} is set, writes every queued packet and then
+     * closes the transport, if {@link #writeLock} is free. When another thread holds it, that
+     * thread reads the flag after it releases the lock and comes here in turn, so the transport
+     * is closed only by a thread that drained the queue after the flag was set, and never before
+     * the packets queued with the association's death are written.
+     *
+     * @return {@code false} if a write failed, which killed the association
+     */
+    private boolean writeQueuedAndReleaseTransport() {
+        if (!writeLock.tryLock()) {
+            return true;
+        }
+        boolean written;
         try {
-            writeQueuedLocked();
+            written = writeQueuedLocked();
         } finally {
             writeLock.unlock();
         }
         closeTransportQuietly();
+        return written;
     }
 
     /**
