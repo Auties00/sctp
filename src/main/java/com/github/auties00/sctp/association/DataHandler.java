@@ -101,12 +101,7 @@ final class DataHandler {
             // to help since the socket has been trying to fill gaps since the watermark was
             // reached. Dropping the chunk instead would leave the peer retransmitting it until
             // the association fails for another reason, so it is aborted.
-            association.events.add(new SocketEvent.SendPacket(
-                    tcb.newPacket()
-                            .add(new AbortChunk(false, List.of(new OutOfResourceErrorCause())))
-                            .build()));
-            association.counters.packetSent();
-            association.internalClose(ErrorKind.RESOURCE_EXHAUSTION, "Reassembly queue is exhausted");
+            abortReassemblyQueueExhausted(tcb);
             return;
         }
         if (queue.isAboveWatermark()
@@ -128,6 +123,21 @@ final class DataHandler {
             tcb.reassemblyQueue().add(tsn, data);
             abortIfMessageTooLarge(tcb);
         }
+    }
+
+    /**
+     * Aborts the association with an Out of Resource error cause, as its reassembly queue is full
+     * and nothing queued will make room.
+     *
+     * @param tcb the control block of the association
+     */
+    private void abortReassemblyQueueExhausted(TransmissionControlBlock tcb) {
+        association.events.add(new SocketEvent.SendPacket(
+                tcb.newPacket()
+                        .add(new AbortChunk(false, List.of(new OutOfResourceErrorCause())))
+                        .build()));
+        association.counters.packetSent();
+        association.internalClose(ErrorKind.RESOURCE_EXHAUSTION, "Reassembly queue is exhausted");
     }
 
     /**
@@ -229,8 +239,24 @@ final class DataHandler {
                           List<? extends SkippedStream> skippedStreams) {
         var tcb = association.tcb();
         if (tcb != null) {
+            var queue = tcb.reassemblyQueue();
+            if (newCumulativeTsn.compareTo(tcb.dataTracker().lastCumulativeAckedTsn()) > 0
+                    && !queue.hasRoomForForwardTsn(newCumulativeTsn, skippedStreams)) {
+                // The chunk would be deferred behind an incoming stream reset and the queue has
+                // no room left for it. While the reader holds assembled messages, taking them
+                // makes room, so the chunk is dropped before the cumulative ack moves and the
+                // peer sends it again. Otherwise nothing will make room: the reset waits for the
+                // cumulative ack this chunk would move, so the association is aborted, as it is
+                // for a DATA chunk that finds the queue exhausted.
+                if (queue.messagesReadyCount() == 0) {
+                    abortReassemblyQueueExhausted(tcb);
+                } else {
+                    tcb.dataTracker().forceImmediateSack(now);
+                }
+                return;
+            }
             if (tcb.dataTracker().handleForwardTsn(now, newCumulativeTsn)) {
-                tcb.reassemblyQueue().handleForwardTsn(newCumulativeTsn, skippedStreams);
+                queue.handleForwardTsn(newCumulativeTsn, skippedStreams);
             }
         }
     }

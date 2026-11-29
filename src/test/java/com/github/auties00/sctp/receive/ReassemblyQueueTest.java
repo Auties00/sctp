@@ -452,6 +452,80 @@ class ReassemblyQueueTest {
     }
 
     @Test
+    void advancingForwardTsnsDuringDeferredResetAreMerged() {
+        for (var interleaved : new boolean[]{false, true}) {
+            var q = new ReassemblyQueue(1 << 20, interleaved);
+            q.enterDeferredReset(new TransmissionSequenceNumber(10), List.of(new StreamId(1)));
+            for (var i = 0; i < 1_000_000; i++) {
+                q.handleForwardTsn(new TransmissionSequenceNumber(11 + i), List.of());
+            }
+            // One merged entry, whatever the number of FORWARD-TSNs; 4,000,000 bytes before.
+            assertEquals(ReassemblyQueue.MIN_ENTRY_CHARGE_BYTES, q.queuedBytes(), "interleaved=" + interleaved);
+            q.resetStreamsAndLeaveDeferredReset(List.of(new StreamId(1)));
+            assertEquals(0, q.queuedBytes(), "interleaved=" + interleaved);
+        }
+    }
+
+    @Test
+    void unmergeableDeferredForwardTsnsAreChargedAndRefusedWhenFull() {
+        var size = 1 << 20;
+        var q = new ReassemblyQueue(size, false);
+        q.enterDeferredReset(new TransmissionSequenceNumber(10), List.of(new StreamId(1)));
+        var perEntry = ReassemblyQueue.MIN_ENTRY_CHARGE_BYTES + ReassemblyQueue.SKIPPED_STREAM_CHARGE_BYTES;
+        var accepted = 0;
+        for (var i = 0; i < 1_000_000; i++) {
+            var tsn = new TransmissionSequenceNumber(11 + i);
+            // Each one skips stream 2 further than the last, so none can be merged.
+            var skipped = List.of(new SkippedStream.ForwardTsn(new StreamId(2), new StreamSequenceNumber(i)));
+            if (!q.hasRoomForForwardTsn(tsn, skipped)) {
+                break;
+            }
+            q.handleForwardTsn(tsn, skipped);
+            accepted++;
+        }
+        assertEquals(size / perEntry, accepted);
+        assertTrue(q.queuedBytes() <= size);
+        // A FORWARD-TSN that is not deferred only releases data, so it always fits.
+        assertTrue(q.hasRoomForForwardTsn(new TransmissionSequenceNumber(10), List.of()));
+    }
+
+    @Test
+    void mergedDeferredForwardTsnsReplayLikeTheOriginalOnes() {
+        var q = makeTraditionalQueue();
+        var other = new DataSequencer(new StreamId(2));
+        other.ordered(bytes("lost0"), "BE"); // TSN 13, SSN 0, lost
+        var ssn1 = other.ordered(bytes("ssn1"), "BE"); // TSN 14
+        other.ordered(bytes("lost2"), "BE"); // TSN 15, SSN 2, lost
+        var ssn3 = other.ordered(bytes("ssn3"), "BE"); // TSN 16
+
+        q.enterDeferredReset(new TransmissionSequenceNumber(12), List.of(new StreamId(1)));
+        q.add(new TransmissionSequenceNumber(14), ssn1);
+        q.add(new TransmissionSequenceNumber(16), ssn3);
+        assertEquals(0, q.messagesReadyCount());
+        assertEquals(small(2), q.queuedBytes());
+
+        var perEntry = ReassemblyQueue.MIN_ENTRY_CHARGE_BYTES + ReassemblyQueue.SKIPPED_STREAM_CHARGE_BYTES;
+        q.handleForwardTsn(new TransmissionSequenceNumber(13),
+                List.of(new SkippedStream.ForwardTsn(new StreamId(2), new StreamSequenceNumber(0))));
+        assertEquals(small(2) + perEntry, q.queuedBytes());
+        // Skips stream 2 further: kept apart, as merging would drop SSN 1 instead of delivering it.
+        q.handleForwardTsn(new TransmissionSequenceNumber(15),
+                List.of(new SkippedStream.ForwardTsn(new StreamId(2), new StreamSequenceNumber(2))));
+        assertEquals(small(2) + 2 * perEntry, q.queuedBytes());
+        // Skips no further on stream 2 and names stream 3: merged into the previous entry.
+        q.handleForwardTsn(new TransmissionSequenceNumber(15),
+                List.of(new SkippedStream.ForwardTsn(new StreamId(2), new StreamSequenceNumber(1)),
+                        new SkippedStream.ForwardTsn(new StreamId(3), new StreamSequenceNumber(0))));
+        assertEquals(small(2) + 2 * perEntry + ReassemblyQueue.SKIPPED_STREAM_CHARGE_BYTES, q.queuedBytes());
+
+        q.resetStreamsAndLeaveDeferredReset(List.of(new StreamId(1)));
+        assertEquals(2, q.messagesReadyCount());
+        assertArrayEquals(bytes("ssn1"), toArray(q.nextMessage().payload()));
+        assertArrayEquals(bytes("ssn3"), toArray(q.nextMessage().payload()));
+        assertEquals(0, q.queuedBytes());
+    }
+
+    @Test
     void deferredDataIsReleasedWhenReplayed() {
         var q = makeTraditionalQueue();
         var seq = new DataSequencer(new StreamId(1));

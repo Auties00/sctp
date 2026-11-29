@@ -18,12 +18,16 @@ import com.github.auties00.sctp.association.HandoverReadiness;
 import com.github.auties00.sctp.Message;
 import com.github.auties00.sctp.SuspendedAssociation;
 import com.github.auties00.sctp.StreamId;
+import com.github.auties00.sctp.sequence.MessageId;
+import com.github.auties00.sctp.sequence.StreamKey;
+import com.github.auties00.sctp.sequence.StreamSequenceNumber;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.packet.DataFragment;
 import com.github.auties00.sctp.packet.SkippedStream;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -51,7 +55,13 @@ import java.util.function.Consumer;
  * <p>While an incoming stream reset is deferred (RFC 6525; the sender's outgoing stream reset
  * request refers to a TSN that hasn't been fully received yet), operations on the affected
  * streams beyond the sender's last assigned TSN are queued and replayed when the reset is
- * eventually performed.
+ * eventually performed. A deferred FORWARD-TSN is charged in {@link #queuedBytes()} like a fragment
+ * (at least {@link #MIN_ENTRY_CHARGE_BYTES}, plus {@link #SKIPPED_STREAM_CHARGE_BYTES} per skipped
+ * stream), one that would not fit in the queue is refused
+ * ({@link #hasRoomForForwardTsn(TransmissionSequenceNumber, List)}), and consecutive deferred
+ * FORWARD-TSNs are merged into one when replaying the merged one has the same effect as replaying
+ * each, so the deferred work stays within the queue size: a peer that never completes its reset
+ * request cannot grow the heap by sending FORWARD-TSNs.
  */
 public final class ReassemblyQueue {
     /**
@@ -71,6 +81,14 @@ public final class ReassemblyQueue {
     public static final int MIN_ENTRY_CHARGE_BYTES = 256;
 
     /**
+     * The number of bytes a deferred FORWARD-TSN is charged for each stream it skips, on top of
+     * {@link #MIN_ENTRY_CHARGE_BYTES}: a parsed skipped stream keeps about 80 bytes of heap alive
+     * (its record, stream identifier and sequence number, and its list or map slot), so a deferred
+     * FORWARD-TSN costs at most about one and a half times its charge.
+     */
+    public static final int SKIPPED_STREAM_CHARGE_BYTES = 64;
+
+    /**
      * An operation deferred while a stream reset is deferred, to be replayed when the reset is
      * performed.
      */
@@ -85,12 +103,17 @@ public final class ReassemblyQueue {
         }
 
         /**
-         * A deferred {@link ReassemblyQueue#handleForwardTsn(TransmissionSequenceNumber, List)} operation.
+         * One or more consecutive deferred
+         * {@link ReassemblyQueue#handleForwardTsn(TransmissionSequenceNumber, List)} operations,
+         * merged into one. The map is owned by this operation and grows as later FORWARD-TSNs are
+         * merged into it.
          *
-         * @param newCumulativeAck the TSN up to which data should be skipped/forgotten
-         * @param skippedStreams   the streams skipped by the chunk
+         * @param newCumulativeAck the highest TSN up to which data should be skipped/forgotten
+         * @param skippedStreams   the skipped streams, in the order they were first named, keyed
+         *                         by {@link ReassemblyQueue#skippedStreamKey(SkippedStream)}
          */
-        record ForwardTsn(TransmissionSequenceNumber newCumulativeAck, List<? extends SkippedStream> skippedStreams)
+        record ForwardTsn(TransmissionSequenceNumber newCumulativeAck,
+                          LinkedHashMap<Object, SkippedStream> skippedStreams)
                 implements DeferredOperation {
         }
     }
@@ -336,13 +359,136 @@ public final class ReassemblyQueue {
     }
 
     /**
-     * Returns the number of bytes accounted for a deferred FORWARD-TSN operation.
+     * Returns the number of bytes charged for a deferred FORWARD-TSN operation.
      *
-     * @param numStreams the number of skipped streams carried by the chunk
-     * @return the accounted cost, in bytes
+     * @param numStreams the number of distinct streams skipped by the operation
+     * @return the charge, in bytes
      */
-    private static int forwardTsnCost(int numStreams) {
-        return (1 + numStreams) * 4;
+    private static int forwardTsnCharge(int numStreams) {
+        return MIN_ENTRY_CHARGE_BYTES + numStreams * SKIPPED_STREAM_CHARGE_BYTES;
+    }
+
+    /**
+     * Returns the key under which a skipped stream is merged: the stream identifier for a
+     * FORWARD-TSN, the ordered/unordered stream key for an I-FORWARD-TSN.
+     *
+     * @param skippedStream the skipped stream
+     * @return its merge key
+     */
+    private static Object skippedStreamKey(SkippedStream skippedStream) {
+        return switch (skippedStream) {
+            case SkippedStream.ForwardTsn(StreamId streamId, _) -> streamId;
+            case SkippedStream.IForwardTsn(StreamKey streamKey, _) -> streamKey;
+        };
+    }
+
+    /**
+     * Returns whether skipping {@code later} right after {@code earlier}, on the same stream,
+     * changes nothing: true when {@code later} skips no further than {@code earlier}.
+     *
+     * @param later   the skipped stream of a later FORWARD-TSN
+     * @param earlier the skipped stream already deferred
+     * @return true if {@code later} is covered by {@code earlier}
+     */
+    private static boolean isCoveredBy(SkippedStream later, SkippedStream earlier) {
+        return switch (later) {
+            case SkippedStream.ForwardTsn(_, StreamSequenceNumber ssn)
+                    when earlier instanceof SkippedStream.ForwardTsn(_, StreamSequenceNumber earlierSsn) ->
+                    ssn.compareTo(earlierSsn) <= 0;
+            case SkippedStream.IForwardTsn(_, MessageId mid)
+                    when earlier instanceof SkippedStream.IForwardTsn(_, MessageId earlierMid) ->
+                    mid.compareTo(earlierMid) <= 0;
+            default -> false;
+        };
+    }
+
+    /**
+     * Returns the deferred FORWARD-TSN a new one can be merged into, or {@code null} when it must
+     * be deferred on its own.
+     *
+     * <p>Replaying two FORWARD-TSNs back to back has the effect of replaying one that skips up to
+     * the higher TSN and names every stream of both, as long as no stream of the later one skips
+     * further than the earlier one does: the unordered data is erased by TSN either way, and each
+     * named stream is handled independently of the others, in the order the streams were first
+     * named. A later one that skips further on a stream the earlier one names is kept apart, as
+     * the complete messages between the two skip points are delivered between the two skips.
+     * Only the last deferred operation is a candidate, so that a FORWARD-TSN is never replayed
+     * before a DATA chunk deferred before it.
+     *
+     * @param skippedStreams the skipped streams of the new FORWARD-TSN
+     * @return the last deferred operation, when the new FORWARD-TSN can be merged into it
+     */
+    private DeferredOperation.ForwardTsn mergeCandidate(List<? extends SkippedStream> skippedStreams) {
+        var operations = deferredResetStreams.deferredOperations();
+        if (operations.isEmpty()
+                || !(operations.getLast() instanceof DeferredOperation.ForwardTsn last)) {
+            return null;
+        }
+        for (var skippedStream : skippedStreams) {
+            var earlier = last.skippedStreams().get(skippedStreamKey(skippedStream));
+            if (earlier != null && !isCoveredBy(skippedStream, earlier)) {
+                return null;
+            }
+        }
+        return last;
+    }
+
+    /**
+     * Returns the number of distinct streams, by merge key, of {@code skippedStreams} that the
+     * provided deferred operation does not name yet.
+     *
+     * @param operation      the deferred operation, or {@code null} for none
+     * @param skippedStreams the skipped streams of a FORWARD-TSN
+     * @return the number of streams the FORWARD-TSN adds
+     */
+    private static int addedStreams(DeferredOperation.ForwardTsn operation,
+                                    List<? extends SkippedStream> skippedStreams) {
+        var keys = new LinkedHashSet<>(skippedStreams.size());
+        for (var skippedStream : skippedStreams) {
+            var key = skippedStreamKey(skippedStream);
+            if (operation == null || !operation.skippedStreams().containsKey(key)) {
+                keys.add(key);
+            }
+        }
+        return keys.size();
+    }
+
+    /**
+     * Returns whether a FORWARD-TSN for {@code newCumulativeAck} would be deferred, because a
+     * stream reset is deferred and the TSN is beyond the sender's last assigned TSN.
+     *
+     * @param newCumulativeAck the TSN up to which data should be skipped/forgotten
+     * @return true if the FORWARD-TSN would be deferred
+     */
+    private boolean defersForwardTsn(TransmissionSequenceNumber newCumulativeAck) {
+        return deferredResetStreams != null
+                && newCumulativeAck.compareTo(deferredResetStreams.senderLastAssignedTsn()) > 0;
+    }
+
+    /**
+     * Returns whether this queue can take a FORWARD-TSN/I-FORWARD-TSN chunk without growing past
+     * its maximum size. A FORWARD-TSN that is not deferred only releases data, so it always fits;
+     * a deferred one fits when its charge, or the charge of the streams it adds to the
+     * FORWARD-TSN it is merged into, does. The caller drops a chunk that does not fit before
+     * acknowledging it, so the peer sends it again, as it does a DATA chunk dropped while the
+     * receiver window is closed.
+     *
+     * @param newCumulativeAck the TSN up to which data should be skipped/forgotten
+     * @param skippedStreams   the streams skipped by the chunk
+     * @return true if {@link #handleForwardTsn(TransmissionSequenceNumber, List)} keeps the queue
+     *         within its maximum size
+     */
+    public boolean hasRoomForForwardTsn(TransmissionSequenceNumber newCumulativeAck,
+                                        List<? extends SkippedStream> skippedStreams) {
+        if (!defersForwardTsn(newCumulativeAck)) {
+            return true;
+        }
+        var candidate = mergeCandidate(skippedStreams);
+        var added = addedStreams(candidate, skippedStreams);
+        var charge = candidate != null
+                ? (long) added * SKIPPED_STREAM_CHARGE_BYTES
+                : forwardTsnCharge(added);
+        return queuedBytes + charge <= maxSizeBytes;
     }
 
     /**
@@ -350,24 +496,56 @@ public final class ReassemblyQueue {
      * the provided TSN.
      *
      * <p>If a stream reset is deferred and the new cumulative ack is beyond the sender's last
-     * assigned TSN, the operation is deferred (with a small byte cost accounted) and replayed
-     * when the reset is performed.
+     * assigned TSN, the operation is deferred and replayed when the reset is performed. It is
+     * charged {@link #MIN_ENTRY_CHARGE_BYTES} plus {@link #SKIPPED_STREAM_CHARGE_BYTES} per
+     * skipped stream or, when merged into the FORWARD-TSN deferred just before it, the charge of
+     * the streams it adds; callers check
+     * {@link #hasRoomForForwardTsn(TransmissionSequenceNumber, List)} first.
      *
      * @param newCumulativeAck the TSN up to which data should be skipped/forgotten
      * @param skippedStreams   the streams skipped by the chunk
      */
     public void handleForwardTsn(TransmissionSequenceNumber newCumulativeAck, List<? extends SkippedStream> skippedStreams) {
-        if (deferredResetStreams != null
-                && newCumulativeAck.compareTo(deferredResetStreams.senderLastAssignedTsn()) > 0) {
-            queuedBytes += forwardTsnCost(skippedStreams.size());
-            deferredResetStreams.deferredOperations()
-                    .add(new DeferredOperation.ForwardTsn(newCumulativeAck, skippedStreams));
+        if (defersForwardTsn(newCumulativeAck)) {
+            deferForwardTsn(newCumulativeAck, skippedStreams);
             return;
         }
 
         var bytesRemovedFromQueue = streams.handleForwardTsn(newCumulativeAck, skippedStreams,
                 onReassembled);
         queuedBytes -= bytesRemovedFromQueue;
+    }
+
+    /**
+     * Defers a FORWARD-TSN, merging it into the FORWARD-TSN deferred just before it when replaying
+     * the merged one has the same effect, and charges it.
+     *
+     * @param newCumulativeAck the TSN up to which data should be skipped/forgotten
+     * @param skippedStreams   the streams skipped by the chunk
+     */
+    private void deferForwardTsn(TransmissionSequenceNumber newCumulativeAck,
+                                 List<? extends SkippedStream> skippedStreams) {
+        var operations = deferredResetStreams.deferredOperations();
+        var candidate = mergeCandidate(skippedStreams);
+        var merged = candidate != null
+                ? candidate.skippedStreams()
+                : new LinkedHashMap<Object, SkippedStream>();
+        var before = merged.size();
+        for (var skippedStream : skippedStreams) {
+            // A stream named twice keeps the further skip point.
+            merged.merge(skippedStreamKey(skippedStream), skippedStream,
+                    (earlier, later) -> isCoveredBy(later, earlier) ? earlier : later);
+        }
+        var added = merged.size() - before;
+        if (candidate == null) {
+            queuedBytes += forwardTsnCharge(added);
+            operations.add(new DeferredOperation.ForwardTsn(newCumulativeAck, merged));
+            return;
+        }
+        queuedBytes += added * SKIPPED_STREAM_CHARGE_BYTES;
+        if (newCumulativeAck.compareTo(candidate.newCumulativeAck()) > 0) {
+            operations.set(operations.size() - 1, new DeferredOperation.ForwardTsn(newCumulativeAck, merged));
+        }
     }
 
     /**
@@ -415,9 +593,9 @@ public final class ReassemblyQueue {
                         queuedBytes -= charge(data.payloadLength());
                         add(tsn, data);
                     }
-                    case DeferredOperation.ForwardTsn(TransmissionSequenceNumber tsn, List<? extends SkippedStream> skipped) -> {
-                        queuedBytes -= forwardTsnCost(skipped.size());
-                        handleForwardTsn(tsn, skipped);
+                    case DeferredOperation.ForwardTsn(TransmissionSequenceNumber tsn, LinkedHashMap<Object, SkippedStream> skipped) -> {
+                        queuedBytes -= forwardTsnCharge(skipped.size());
+                        handleForwardTsn(tsn, List.copyOf(skipped.values()));
                     }
                 }
             }
