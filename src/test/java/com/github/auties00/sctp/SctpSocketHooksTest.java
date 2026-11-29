@@ -362,6 +362,47 @@ class SctpSocketHooksTest {
     }
 
     @Test
+    @DisplayName("a buffered amount wait ends as soon as its cancellation condition holds and the awaiters are woken")
+    void cancelledWait() throws Exception {
+        var pipe = PipeEnd.pair();
+        var sockets = crossingPair(pipe,
+                builder(pipe[0], "A").maxSendBufferSize(20_000).perStreamSendQueueLimit(20_000),
+                builder(pipe[1], "Z"));
+        try {
+            var stream = sockets[0].selectStream(STREAM);
+            pipe[0].holding = true;
+            while (stream.prepareSend(BINARY).trySend(ByteBuffer.wrap(new byte[2_000]))) {
+                assertTrue(stream.bufferedAmount() <= 22_000);
+            }
+            var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+            var outcome = new java.util.concurrent.atomic.AtomicReference<Object>();
+            var started = System.nanoTime();
+            var waiter = Thread.ofVirtual().start(() -> {
+                try {
+                    outcome.set(stream.awaitBufferedAmount(0, Duration.ofSeconds(20), cancelled::get));
+                } catch (Exception exception) {
+                    outcome.set(exception);
+                }
+            });
+            Thread.sleep(200);
+            assertTrue(waiter.isAlive(), "the wait ended before it was cancelled");
+            cancelled.set(true);
+            stream.wakeAwaiters();
+            waiter.join(TIMEOUT);
+            assertFalse(waiter.isAlive(), "the cancelled wait never ended");
+            assertEquals(Boolean.FALSE, outcome.get());
+            assertTrue(System.nanoTime() - started < 5_000_000_000L, "the wait ran into its timeout");
+            assertFalse(stream.awaitBufferedAmount(0, TIMEOUT, () -> true), "a condition that holds already ends the wait at once");
+            assertThrows(NullPointerException.class, () -> stream.awaitBufferedAmount(0, TIMEOUT, null));
+            pipe[0].holding = false;
+            assertTrue(stream.awaitBufferedAmount(0, TIMEOUT, () -> false));
+        } finally {
+            sockets[0].close();
+            sockets[1].close();
+        }
+    }
+
+    @Test
     @DisplayName("a peer ABORT reports its cause codes, 12 for a user-initiated abort")
     void abortCauseCodes() throws Exception {
         var pipe = PipeEnd.pair();

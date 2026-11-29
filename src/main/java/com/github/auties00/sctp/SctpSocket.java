@@ -58,6 +58,7 @@ import java.util.Set;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
@@ -146,6 +147,12 @@ public final class SctpSocket implements AutoCloseable {
      * fewer.
      */
     private static final int MAX_DEFERRED_INPUT = 1024;
+
+    /**
+     * The cancellation condition of a buffered amount wait that only its timeout or the
+     * buffer's draining ends.
+     */
+    private static final BooleanSupplier NEVER_CANCELLED = () -> false;
 
     private final Socket engine;
     private final Transport transport;
@@ -1292,6 +1299,42 @@ public final class SctpSocket implements AutoCloseable {
          */
         boolean awaitBufferedAmount(int bytes, Duration timeout)
                 throws AssociationAbortedException, InterruptedException;
+
+        /**
+         * Blocks until this stream's {@linkplain #bufferedAmount() buffered amount} is at or
+         * below {@code bytes}, {@code timeout} elapses, or {@code cancelled} returns
+         * {@code true}. A sender waiting for room in a buffer that another thread may stop
+         * using, such as a channel being closed, passes the condition that stops it, and the
+         * thread that makes it true calls {@link #wakeAwaiters()} afterwards.
+         *
+         * <p>{@code cancelled} is evaluated before the first wait and after every wake-up, by
+         * the waiting thread while it holds the socket's lock: it must be fast, must not block
+         * and must not call into this socket or take a lock that a thread calling into this
+         * socket may hold. A condition made true before {@link #wakeAwaiters()} is called is
+         * never missed.
+         *
+         * @param bytes     the buffered amount to wait for, in bytes, not negative
+         * @param timeout   how long to wait at most
+         * @param cancelled the condition that ends the wait early
+         * @return {@code true} if the buffered amount is at or below {@code bytes},
+         *         {@code false} if {@code timeout} elapsed or {@code cancelled} returned
+         *         {@code true} first
+         * @throws AssociationAbortedException if the association is dead or dies while waiting
+         * @throws InterruptedException        if the calling thread is interrupted while waiting
+         * @throws NullPointerException        if {@code timeout} or {@code cancelled} is
+         *                                     {@code null}
+         * @throws IllegalArgumentException    if {@code bytes} or {@code timeout} is negative
+         */
+        boolean awaitBufferedAmount(int bytes, Duration timeout, BooleanSupplier cancelled)
+                throws AssociationAbortedException, InterruptedException;
+
+        /**
+         * Wakes every thread blocked in this socket's
+         * {@link #awaitBufferedAmount(int, Duration, BooleanSupplier)}, so each evaluates its
+         * cancellation condition again; a thread whose condition still returns {@code false}
+         * keeps waiting. Never blocks for longer than it takes to acquire the socket's lock.
+         */
+        void wakeAwaiters();
     }
 
     /**
@@ -1947,9 +1990,16 @@ public final class SctpSocket implements AutoCloseable {
         @Override
         public boolean awaitBufferedAmount(int bytes, Duration timeout)
                 throws AssociationAbortedException, InterruptedException {
+            return awaitBufferedAmount(bytes, timeout, NEVER_CANCELLED);
+        }
+
+        @Override
+        public boolean awaitBufferedAmount(int bytes, Duration timeout, BooleanSupplier cancelled)
+                throws AssociationAbortedException, InterruptedException {
             if (bytes < 0) {
                 throw new IllegalArgumentException("bytes must not be negative: " + bytes);
             }
+            Objects.requireNonNull(cancelled, "cancelled");
             var remainingNanos = saturatedNanos(timeout);
             lock.lock();
             try {
@@ -1958,11 +2008,21 @@ public final class SctpSocket implements AutoCloseable {
                         return true;
                     }
                     throwIfDeadLocked();
-                    if (remainingNanos <= 0) {
+                    if (remainingNanos <= 0 || cancelled.getAsBoolean()) {
                         return false;
                     }
                     remainingNanos = changed.awaitNanos(remainingNanos);
                 }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        public void wakeAwaiters() {
+            lock.lock();
+            try {
+                changed.signalAll();
             } finally {
                 lock.unlock();
             }
