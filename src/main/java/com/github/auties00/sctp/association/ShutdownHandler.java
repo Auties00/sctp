@@ -115,7 +115,11 @@ final class ShutdownHandler {
             }
             case State.ShutdownAckSent(var t2Shutdown, var tcb) -> {
                 // Retransmission of SHUTDOWN chunk: the sent SHUTDOWN ACK must have been lost.
-                // Resend and restart timer.
+                // Resend and restart timer, once per packet however many SHUTDOWN chunks it
+                // carries.
+                if (!association.claimReply(Association.Reply.SHUTDOWN_ACK)) {
+                    return;
+                }
                 t2Shutdown.setDuration(tcb.rto().rto());
                 t2Shutdown.start(now);
                 sendShutdownAck(tcb);
@@ -187,6 +191,9 @@ final class ShutdownHandler {
                 //   Verification Tag field of the outbound packet with the Verification Tag
                 //   received in the SHUTDOWN ACK chunk and set the T bit in the Chunk Flags to
                 //   indicate that the Verification Tag is reflected.
+                if (!association.claimReply(Association.Reply.SHUTDOWN_COMPLETE)) {
+                    return;
+                }
                 association.events.add(new SocketEvent.SendPacket(
                         SctpPacket.builder(
                                 header.verificationTag(),
@@ -217,6 +224,7 @@ final class ShutdownHandler {
         //   If an endpoint is in the SHUTDOWN-ACK-SENT state and receives a SHUTDOWN ACK,
         //   it MUST stop the T2-shutdown timer, send a SHUTDOWN COMPLETE chunk to its peer,
         //   and remove all record of the association.
+        association.claimReply(Association.Reply.SHUTDOWN_COMPLETE);
         association.events.add(new SocketEvent.SendPacket(
                 tcb.newPacket()
                         .add(new ShutdownCompleteChunk(false))

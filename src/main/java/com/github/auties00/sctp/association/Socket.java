@@ -30,6 +30,7 @@ import com.github.auties00.sctp.SocketEvent;
 import com.github.auties00.sctp.SuspendedAssociation;
 import com.github.auties00.sctp.SocketState;
 import com.github.auties00.sctp.timer.SocketTime;
+import com.github.auties00.sctp.packet.SctpMath;
 import com.github.auties00.sctp.StreamId;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.jfr.PacketReceivedEvent;
@@ -355,13 +356,26 @@ public final class Socket implements AutoCloseable {
             //
             //   [...] report the unrecognized chunk in an ERROR chunk using the 'Unrecognized Chunk
             //   Type' error cause.
+            //
+            // Only the first such chunk of a packet is reported, and only as much of it as fits
+            // one packet: the report must not cost the peer's packet more packets or bytes than
+            // it carried. The cause keeps the chunk's header, so the type that was not recognized
+            // is still named.
             var tcb = association.tcb();
-            if (tcb != null) {
-                var serialized = new byte[chunk.serializedSize()];
-                chunk.serializeTo(serialized, 0);
+            if (tcb != null && association.claimReply(Association.Reply.UNRECOGNIZED_CHUNK_ERROR)) {
+                var packet = tcb.newPacket();
+                // The ERROR chunk header and the cause header take four bytes each
+                var room = SctpMath.roundDownTo4(packet.bytesRemaining() - 8);
+                var serialized = new byte[Math.min(chunk.serializedSize(), room)];
+                if (serialized.length == chunk.serializedSize()) {
+                    chunk.serializeTo(serialized, 0);
+                } else {
+                    var whole = new byte[chunk.serializedSize()];
+                    chunk.serializeTo(whole, 0);
+                    System.arraycopy(whole, 0, serialized, 0, serialized.length);
+                }
                 association.events.add(new SocketEvent.SendPacket(
-                        tcb.newPacket()
-                                .add(new ErrorChunk(List.of(
+                        packet.add(new ErrorChunk(List.of(
                                         new UnrecognizedChunkErrorCause(serialized))))
                                 .build()));
                 association.counters.packetSent();
@@ -471,6 +485,23 @@ public final class Socket implements AutoCloseable {
             }
         }
 
+        association.beginInboundPacket();
+        try {
+            handleChunks(now, parsed);
+        } finally {
+            association.endInboundPacket();
+        }
+    }
+
+    /**
+     * Handles the chunks of a received and validated packet, in order, then sends a SACK if one
+     * is due. Each kind of reply a chunk asks for is sent at most once for the packet, see
+     * {@link Association.Reply}.
+     *
+     * @param now    the current time on the socket's timeline
+     * @param parsed the received packet
+     */
+    private void handleChunks(SocketTime now, SctpPacket parsed) {
         association.shutdownHandler.maybeSendShutdownOnPacketReceived(now, parsed.chunks());
         chunks:
         for (var chunk : parsed.chunks()) {

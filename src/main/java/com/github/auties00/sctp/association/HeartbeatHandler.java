@@ -53,20 +53,49 @@ final class HeartbeatHandler {
      * responding with a HEARTBEAT ACK chunk echoing the received parameters, if there is an
      * association.
      *
+     * <p>A HEARTBEAT that does not carry exactly one Heartbeat Information parameter is a
+     * protocol violation and is not answered (<a
+     * href="https://datatracker.ietf.org/doc/html/rfc9260#section-3.3.5">RFC 9260, section
+     * 3.3.5</a>). Only the first HEARTBEAT of a packet is answered, and none whose echo would not
+     * fit one packet: the answers must not cost the peer's packet more packets or bytes than it
+     * carried.
+     *
      * @param chunk the received HEARTBEAT chunk
      */
     void handleHeartbeatReq(HeartbeatRequestChunk chunk) {
+        var heartbeatInfos = 0;
+        for (var parameter : chunk.parameters()) {
+            if (parameter instanceof HeartbeatInfoParameter) {
+                heartbeatInfos++;
+            }
+        }
+        if (heartbeatInfos != 1) {
+            association.events.add(new SocketEvent.Error(
+                    ErrorKind.PROTOCOL_VIOLATION,
+                    "HEARTBEAT chunk must carry exactly one Heartbeat Information parameter, it carries "
+                            + heartbeatInfos));
+            return;
+        }
         // From <https://datatracker.ietf.org/doc/html/rfc9260#section-8.3-9>:
         //
         //   The receiver of the HEARTBEAT chunk SHOULD immediately respond with a HEARTBEAT ACK
         //   chunk that contains the Heartbeat Information TLV, together with any other received
         //   TLVs, copied unchanged from the received HEARTBEAT chunk.
         var tcb = association.tcb();
-        if (tcb != null) {
-            association.events.add(new SocketEvent.SendPacket(
-                    tcb.newPacket()
-                            .add(new HeartbeatAckChunk(chunk.parameters()))
-                            .build()));
+        if (tcb == null) {
+            return;
+        }
+        var ack = new HeartbeatAckChunk(chunk.parameters());
+        var packet = tcb.newPacket();
+        if (!packet.fits(ack)) {
+            association.events.add(new SocketEvent.Error(
+                    ErrorKind.PROTOCOL_VIOLATION,
+                    "HEARTBEAT chunk of " + chunk.serializedSize()
+                            + " bytes cannot be echoed in one packet"));
+            return;
+        }
+        if (association.claimReply(Association.Reply.HEARTBEAT_ACK)) {
+            association.events.add(new SocketEvent.SendPacket(packet.add(ack).build()));
             association.counters.packetSent();
         }
     }

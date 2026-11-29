@@ -36,6 +36,7 @@ import com.github.auties00.sctp.packet.chunk.IForwardTsnChunk;
 import com.github.auties00.sctp.packet.chunk.InitAckChunk;
 import com.github.auties00.sctp.packet.chunk.InitChunk;
 import com.github.auties00.sctp.packet.cause.MissingMandatoryParameterErrorCause;
+import com.github.auties00.sctp.packet.cause.ProtocolViolationErrorCause;
 import com.github.auties00.sctp.packet.parameter.Parameter;
 import com.github.auties00.sctp.packet.chunk.ReConfigChunk;
 import com.github.auties00.sctp.packet.SctpPacket;
@@ -192,9 +193,14 @@ final class ConnectHandler {
      * <a href="https://datatracker.ietf.org/doc/html/rfc9260#section-5.1">RFC 9260, section
      * 5.1</a>), also covering initialization collisions and peer restarts.
      *
+     * <p>Only the first INIT of a packet is answered.
+     *
      * @param chunk the received INIT chunk
      */
     void handleInit(InitChunk chunk) {
+        if (!association.claimReply(Association.Reply.INIT_ACK)) {
+            return;
+        }
         int myVerificationTag;
         TransmissionSequenceNumber myInitialTsn;
         long tieTag;
@@ -359,6 +365,23 @@ final class ConnectHandler {
                     "InitAck chunk doesn't contain a cookie");
             return;
         }
+        var abortBuilder = SctpPacket.builder(
+                chunk.initiateTag(),
+                association.options.localPort(),
+                association.options.remotePort(),
+                association.options.mtu());
+        if (!abortBuilder.fits(new CookieEchoChunk(cookie))) {
+            // The COOKIE ECHO must reach the peer in one packet (it is the first chunk of the
+            // packet it travels in), so a state cookie too large for it cannot be echoed.
+            var reason = "State cookie of " + cookie.length + " bytes does not fit in a packet";
+            association.events.add(new SocketEvent.SendPacket(
+                    abortBuilder
+                            .add(new AbortChunk(false, List.of(new ProtocolViolationErrorCause(reason))))
+                            .build()));
+            association.counters.packetSent();
+            association.internalClose(ErrorKind.PROTOCOL_VIOLATION, reason);
+            return;
+        }
 
         association.sendQueue.enableMessageInterleaving(capabilities.messageInterleaving());
         association.sendQueue.limitInterleavedMessages(Integer.toUnsignedLong(chunk.aRwnd()));
@@ -408,6 +431,9 @@ final class ConnectHandler {
     void handleCookieEcho(SocketTime now,
                           SctpPacket.CommonHeader header,
                           CookieEchoChunk chunk) {
+        if (!association.claimReply(Association.Reply.COOKIE_ECHO)) {
+            return;
+        }
         StateCookie cookie;
         try {
             cookie = StateCookie.fromBytes(chunk.cookie(), association.options.implementation());

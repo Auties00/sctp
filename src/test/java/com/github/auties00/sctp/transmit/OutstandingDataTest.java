@@ -453,6 +453,36 @@ class OutstandingDataTest {
     }
 
     @Test
+    void forwardTsnNamesNoMoreStreamsThanAllowed() {
+        // One abandoned single-fragment message on each of 600 streams: a FORWARD-TSN naming all
+        // of them would be 2,408 bytes, more than one packet
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, new TransmissionSequenceNumber(9));
+        var streams = 600;
+        for (var i = 0; i < streams; i++) {
+            insertLimitedRtx(buf, new DataSequencer(new StreamId(i)).ordered(bytes("a"), "BE"), 0);
+        }
+        buf.nackAll();
+        assertTrue(buf.shouldSendForwardTsn());
+
+        var limited = buf.createForwardTsn(100);
+        assertEquals(100, limited.skippedStreams().size());
+        assertEquals(new TransmissionSequenceNumber(9 + 100), limited.newCumulativeTsn());
+        var limitedI = buf.createIForwardTsn(100);
+        assertEquals(100, limitedI.skippedStreams().size());
+        assertEquals(new TransmissionSequenceNumber(9 + 100), limitedI.newCumulativeTsn());
+
+        var whole = buf.createForwardTsn();
+        assertEquals(streams, whole.skippedStreams().size());
+        assertEquals(new TransmissionSequenceNumber(9 + streams), whole.newCumulativeTsn());
+
+        // Once the peer acknowledges the limited one, the next one skips the following streams
+        buf.handleSack(limited.newCumulativeTsn(), List.of(), false);
+        var next = buf.createForwardTsn(100);
+        assertEquals(new TransmissionSequenceNumber(9 + 200), next.newCumulativeTsn());
+        assertEquals(new StreamId(100), next.skippedStreams().getFirst().streamId());
+    }
+
+    @Test
     void ackWithGapBlocksFromRfc9260Section334() {
         var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, new TransmissionSequenceNumber(9));
         var seq = new DataSequencer(new StreamId(1));

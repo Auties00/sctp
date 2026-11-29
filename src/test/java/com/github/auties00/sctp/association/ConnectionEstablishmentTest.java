@@ -173,6 +173,48 @@ class ConnectionEstablishmentTest {
     }
 
     @Test
+    void attemptConnectWithCookieTooLargeToEcho() throws Exception {
+        var options = defaultOptions();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", options);
+        socketA.connect();
+        socketZ.handleInput(expectSentPacket(socketA.pollEvent()));
+        var packet = expectSentPacket(socketZ.pollEvent());
+        var chunks = SctpPacket.fromBytes(packet, options).chunks();
+        if (!(chunks.get(chunks.size() - 1) instanceof InitAckChunk initAck)) {
+            throw new IllegalStateException();
+        }
+
+        // A cookie of 4,000 bytes: the COOKIE ECHO carrying it cannot fit one packet
+        var parameters = new java.util.ArrayList<com.github.auties00.sctp.packet.parameter.Parameter>(
+                initAck.parameters().stream()
+                        .filter(p -> !(p instanceof StateCookieParameter))
+                        .toList());
+        parameters.add(new StateCookieParameter(new byte[4000]));
+        var rebuiltPacket = SctpPacket.builder(
+                socketA.verificationTag(),
+                options.localPort(),
+                options.remotePort(),
+                16_384)
+                .add(new InitAckChunk(
+                        initAck.initiateTag(),
+                        initAck.aRwnd(),
+                        initAck.nbrOutboundStreams(),
+                        initAck.nbrInboundStreams(),
+                        initAck.initialTsn(),
+                        parameters))
+                .build();
+        socketA.handleInput(rebuiltPacket);
+
+        var abortBytes = expectSentPacket(socketA.pollEvent());
+        assertTrue(abortBytes.length <= options.mtu());
+        var abort = assertInstanceOf(AbortChunk.class, SctpPacket.fromBytes(abortBytes, options).chunks().get(0));
+        assertInstanceOf(com.github.auties00.sctp.packet.cause.ProtocolViolationErrorCause.class,
+                abort.errorCauses().get(0));
+        assertEquals(ErrorKind.PROTOCOL_VIOLATION, expectOnAborted(socketA.pollEvent()));
+    }
+
+    @Test
     void establishConnectionLostCookieAck() {
         var options = defaultOptions();
         var socketA = createSocket("A", options);

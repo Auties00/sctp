@@ -104,6 +104,13 @@ final class StreamResetHandler {
      * carried parameter, sends the collected responses in a single RE-CONFIG chunk, and tries to
      * send more buffered packets.
      *
+     * <p>A chunk whose parameters are not one of the combinations of <a
+     * href="https://datatracker.ietf.org/doc/html/rfc6525#section-3.1">RFC 6525, section 3.1</a>
+     * is a protocol violation and is neither processed nor answered. Only the first RE-CONFIG of
+     * a packet that carries a request is processed; the later ones are dropped, and their
+     * senders retransmit them: answering each would turn one packet of small chunks into as many
+     * outbound packets.
+     *
      * @param now   the current time
      * @param chunk the received RE-CONFIG chunk
      */
@@ -113,29 +120,24 @@ final class StreamResetHandler {
             return;
         }
 
-        if (chunk.parameters().isEmpty()) {
+        if (!validate(chunk.parameters())) {
+            return;
+        }
+
+        if (carriesRequest(chunk.parameters())
+                && !association.claimReply(Association.Reply.RECONFIG_RESPONSE)) {
             association.events.add(new SocketEvent.Error(
                     ErrorKind.PROTOCOL_VIOLATION,
-                    "RE-CONFIG chunk must have at least one parameter"));
+                    "Only one RE-CONFIG chunk carrying a request is processed per packet"));
             return;
         }
 
         var responses = new ArrayList<Parameter>();
-        var hasSeenOutgoingResetRequest = false;
 
         for (var parameter : chunk.parameters()) {
             switch (parameter) {
-                case OutgoingSsnResetRequestParameter req -> {
-                    if (hasSeenOutgoingResetRequest) {
-                        association.events.add(new SocketEvent.Error(
-                                ErrorKind.PROTOCOL_VIOLATION,
-                                "RE-CONFIG chunk must not have multiple Outgoing SSN Reset Request parameters"));
-                        return;
-                    }
-                    hasSeenOutgoingResetRequest = true;
-
-                    handleOutgoingResetRequest(tcb, req, responses);
-                }
+                case OutgoingSsnResetRequestParameter req ->
+                        handleOutgoingResetRequest(tcb, req, responses);
                 case IncomingSsnResetRequestParameter req ->
                         handleIncomingResetRequest(tcb, req, responses);
                 case ReconfigurationResponseParameter resp ->
@@ -167,6 +169,91 @@ final class StreamResetHandler {
         // this request to finish, continue resetting them. Also, if a response was processed,
         // pending to-be-reset streams may now have become unpaused. Try to send more DATA chunks.
         association.sendBufferedPackets(now);
+    }
+
+    /**
+     * Checks that the parameters of a received RE-CONFIG chunk are one of the combinations RFC
+     * 6525 allows, reporting a protocol violation otherwise: one or two parameters, two only when
+     * they are an Outgoing and an Incoming SSN Reset Request, an Add Outgoing and an Add Incoming
+     * Streams Request, a Re-configuration Response and an Outgoing SSN Reset Request, or two
+     * Re-configuration Responses. A pair is accepted in either order.
+     *
+     * @param parameters the parameters of the chunk
+     * @return true if the chunk may be processed
+     */
+    private boolean validate(List<Parameter> parameters) {
+        // From <https://datatracker.ietf.org/doc/html/rfc6525#section-3.1>:
+        //
+        //   Note that each RE-CONFIG chunk holds at least one parameter and at most two
+        //   parameters. Only the following combinations are allowed: [...]
+        String violation;
+        switch (parameters.size()) {
+            case 0 -> violation = "RE-CONFIG chunk must have at least one parameter";
+            case 1 -> violation = switch (parameters.getFirst()) {
+                case OutgoingSsnResetRequestParameter _,
+                     IncomingSsnResetRequestParameter _,
+                     SsnTsnResetRequestParameter _,
+                     AddOutgoingStreamsRequestParameter _,
+                     AddIncomingStreamsRequestParameter _,
+                     ReconfigurationResponseParameter _ -> null;
+                default -> "RE-CONFIG chunk carries an unknown parameter";
+            };
+            case 2 -> {
+                var first = parameters.get(0);
+                var second = parameters.get(1);
+                if (first instanceof OutgoingSsnResetRequestParameter
+                        && second instanceof OutgoingSsnResetRequestParameter) {
+                    violation = "RE-CONFIG chunk must not have multiple Outgoing SSN Reset Request parameters";
+                } else if (isAllowedPair(first, second) || isAllowedPair(second, first)) {
+                    violation = null;
+                } else {
+                    violation = "RE-CONFIG chunk carries a combination of parameters RFC 6525 does not allow";
+                }
+            }
+            default -> violation = "RE-CONFIG chunk must have at most two parameters, it has "
+                    + parameters.size();
+        }
+        if (violation == null) {
+            return true;
+        }
+        association.events.add(new SocketEvent.Error(ErrorKind.PROTOCOL_VIOLATION, violation));
+        return false;
+    }
+
+    /**
+     * Returns whether two parameters, in this order, are one of the pairs RFC 6525 allows in a
+     * RE-CONFIG chunk.
+     *
+     * @param first  the first parameter
+     * @param second the second parameter
+     * @return true if the pair is allowed
+     */
+    private static boolean isAllowedPair(Parameter first, Parameter second) {
+        return switch (first) {
+            case OutgoingSsnResetRequestParameter _ ->
+                    second instanceof IncomingSsnResetRequestParameter;
+            case AddOutgoingStreamsRequestParameter _ ->
+                    second instanceof AddIncomingStreamsRequestParameter;
+            case ReconfigurationResponseParameter _ ->
+                    second instanceof OutgoingSsnResetRequestParameter
+                            || second instanceof ReconfigurationResponseParameter;
+            default -> false;
+        };
+    }
+
+    /**
+     * Returns whether the parameters of a RE-CONFIG chunk carry a request, which is answered.
+     *
+     * @param parameters the parameters of the chunk
+     * @return true if any parameter is not a Re-configuration Response
+     */
+    private static boolean carriesRequest(List<Parameter> parameters) {
+        for (var parameter : parameters) {
+            if (!(parameter instanceof ReconfigurationResponseParameter)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

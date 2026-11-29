@@ -293,14 +293,37 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
         }
 
         /**
+         * Returns whether {@code chunk} can be added without the packet exceeding its maximum
+         * size, that is whether its serialized size rounded up to a four-byte boundary is at most
+         * {@link #bytesRemaining()}.
+         *
+         * @param chunk the chunk to check
+         * @return true if {@link #add(Chunk)} accepts the chunk
+         */
+        public boolean fits(Chunk chunk) {
+            return SctpMath.roundUpTo4(chunk.serializedSize()) <= bytesRemaining();
+        }
+
+        /**
          * Adds a chunk to the packet: the packet grows by the chunk's serialized size rounded up
          * to a four-byte boundary (by the common header too, on the first call), and the chunk is
          * serialized at that place by {@link #build()}.
          *
+         * <p>A packet never grows past its maximum size: a chunk that does not fit is refused,
+         * so a caller adding a chunk whose size it does not control checks {@link #fits(Chunk)}
+         * first.
+         *
          * @param chunk the chunk to add
          * @return this builder
+         * @throws IllegalArgumentException if the chunk does not fit, see {@link #fits(Chunk)};
+         *                                  the builder is left unchanged
          */
         public Builder add(Chunk chunk) {
+            if (!fits(chunk)) {
+                throw new IllegalArgumentException("A chunk of " + chunk.serializedSize()
+                        + " bytes does not fit in the " + bytesRemaining()
+                        + " bytes left in the packet");
+            }
             if (size == 0) {
                 size = COMMON_HEADER_SIZE;
             }
@@ -315,7 +338,6 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
             chunkCount += 1;
             size = SctpMath.roundUpTo4(size + chunk.serializedSize());
             assert SctpMath.isDivisibleBy4(size);
-            assert size <= maxPacketSize;
             return this;
         }
 

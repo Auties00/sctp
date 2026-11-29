@@ -78,7 +78,7 @@ final class DataHandler {
                     ErrorKind.PROTOCOL_VIOLATION,
                     "Received DATA chunk with no user data"));
             var tcb = association.tcb();
-            if (tcb != null) {
+            if (tcb != null && association.claimReply(Association.Reply.NO_USER_DATA_ERROR)) {
                 association.events.add(new SocketEvent.SendPacket(
                         tcb.newPacket()
                                 .add(new ErrorChunk(List.of(new NoUserDataErrorCause(tsn))))

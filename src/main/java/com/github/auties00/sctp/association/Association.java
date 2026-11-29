@@ -26,6 +26,7 @@ import com.github.auties00.sctp.packet.SctpPacket;
 import com.github.auties00.sctp.transmit.SendQueue;
 
 import java.time.Duration;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -109,6 +110,18 @@ final class Association {
      * chunk carried them; empty until one is received.
      */
     List<Integer> abortCauseCodes = List.of();
+
+    /**
+     * The replies already sent to the packet {@link Socket#handleInput(byte[])} is handling,
+     * empty while it handles none.
+     */
+    private final EnumSet<Reply> repliesToInboundPacket = EnumSet.noneOf(Reply.class);
+
+    /**
+     * Whether {@link Socket#handleInput(byte[])} is handling a packet, so that
+     * {@link #claimReply(Reply)} limits the replies to it.
+     */
+    private boolean handlingInboundPacket;
 
     /**
      * The connection establishment handler.
@@ -219,6 +232,75 @@ final class Association {
     }
 
     /**
+     * A reply a received chunk asks for in a packet of its own. One inbound packet gets at most
+     * one reply of each kind, however many chunks asking for it it carries: answering each chunk
+     * separately would turn one packet of small chunks into as many outbound packets, each of
+     * which the transport below seals and sends on its own.
+     */
+    enum Reply {
+        /**
+         * The HEARTBEAT ACK answering a HEARTBEAT.
+         */
+        HEARTBEAT_ACK,
+        /**
+         * The ERROR reporting a chunk of an unrecognized type whose type asks for a report.
+         */
+        UNRECOGNIZED_CHUNK_ERROR,
+        /**
+         * The ERROR reporting a DATA chunk without user data.
+         */
+        NO_USER_DATA_ERROR,
+        /**
+         * The RE-CONFIG answering the requests of a RE-CONFIG.
+         */
+        RECONFIG_RESPONSE,
+        /**
+         * The INIT ACK answering an INIT.
+         */
+        INIT_ACK,
+        /**
+         * The handling of a COOKIE ECHO, which answers it with a COOKIE ACK.
+         */
+        COOKIE_ECHO,
+        /**
+         * The SHUTDOWN ACK answering a SHUTDOWN.
+         */
+        SHUTDOWN_ACK,
+        /**
+         * The SHUTDOWN COMPLETE answering a SHUTDOWN ACK.
+         */
+        SHUTDOWN_COMPLETE
+    }
+
+    /**
+     * Starts handling a received packet: until {@link #endInboundPacket()}, each kind of
+     * {@link Reply} is granted once.
+     */
+    void beginInboundPacket() {
+        repliesToInboundPacket.clear();
+        handlingInboundPacket = true;
+    }
+
+    /**
+     * Ends the handling of the received packet started by {@link #beginInboundPacket()}.
+     */
+    void endInboundPacket() {
+        handlingInboundPacket = false;
+        repliesToInboundPacket.clear();
+    }
+
+    /**
+     * Claims the reply of the given kind to the packet being handled.
+     *
+     * @param reply the kind of reply about to be sent
+     * @return true if the reply may be sent: no reply of this kind was sent to the packet being
+     *         handled, or no packet is being handled (a timer or a user call sends it)
+     */
+    boolean claimReply(Reply reply) {
+        return !handlingInboundPacket || repliesToInboundPacket.add(reply);
+    }
+
+    /**
      * Sends as many packets with buffered chunks (control and data) as allowed by the congestion
      * window, starting from an empty packet. Does nothing if there is no established connection.
      *
@@ -259,7 +341,8 @@ final class Association {
                     }
                     if (now.compareTo(tcb.limitForwardTsnUntil()) >= 0
                             && tcb.retransmissionQueue().shouldSendForwardTsn(now)) {
-                        builder.add(tcb.retransmissionQueue().createForwardTsn());
+                        builder.add(tcb.retransmissionQueue()
+                                .createForwardTsn(builder.bytesRemaining()));
                         // From <https://datatracker.ietf.org/doc/html/rfc3758#section-3.5>:
                         //
                         //   IMPLEMENTATION NOTE: An implementation may wish to limit the number of

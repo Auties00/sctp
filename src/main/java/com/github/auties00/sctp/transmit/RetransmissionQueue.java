@@ -853,11 +853,27 @@ public final class RetransmissionQueue {
      * @return the created chunk
      */
     public Chunk createForwardTsn() {
+        return createForwardTsn(Integer.MAX_VALUE);
+    }
+
+    /**
+     * Creates a FORWARD-TSN chunk, as {@link #createForwardTsn()} does, of at most
+     * {@code maxSize} bytes: when the abandoned chunks span more streams than fit, the new
+     * cumulative TSN stops before the first one whose stream does not fit, and a later
+     * FORWARD-TSN skips the rest.
+     *
+     * @param maxSize the largest serialized size of the chunk, its header included
+     * @return the created chunk
+     */
+    public Chunk createForwardTsn(int maxSize) {
         assert partialReliability;
+        // A 4-byte chunk header and the 4-byte new cumulative TSN, then 4 bytes per skipped
+        // stream in a FORWARD-TSN and 8 in an I-FORWARD-TSN
+        var room = Math.max(0, maxSize - 8);
         if (!useMessageInterleaving) {
-            return outstandingData.createForwardTsn();
+            return outstandingData.createForwardTsn(room / 4);
         }
-        return outstandingData.createIForwardTsn();
+        return outstandingData.createIForwardTsn(room / 8);
     }
 
     /**

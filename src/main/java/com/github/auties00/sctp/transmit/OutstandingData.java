@@ -635,6 +635,19 @@ final class OutstandingData {
      * @return the FORWARD-TSN chunk
      */
     ForwardTsnChunk createForwardTsn() {
+        return createForwardTsn(Integer.MAX_VALUE);
+    }
+
+    /**
+     * Creates a FORWARD-TSN chunk naming at most {@code maxSkippedStreams} streams: the new
+     * cumulative TSN stops before the first abandoned chunk whose stream would exceed the limit,
+     * so the chunk fits the packet it is sent in and the TSNs after that point are skipped by a
+     * later FORWARD-TSN.
+     *
+     * @param maxSkippedStreams the largest number of skipped streams the chunk may carry
+     * @return the FORWARD-TSN chunk
+     */
+    ForwardTsnChunk createForwardTsn(int maxSkippedStreams) {
         // Ordered by the plain numeric stream id.
         var skippedPerOrderedStream = new TreeMap<StreamId, StreamSequenceNumber>();
         var newCumulativeTsn = lastCumulativeTsnAck;
@@ -646,6 +659,11 @@ final class OutstandingData {
             if (streamResetBreakpointTsns.contains(tsn)
                     || !tsn.equals(newCumulativeTsn.plus(1))
                     || !item.isAbandoned()) {
+                break;
+            }
+            if (item.data.streamKey().isOrdered()
+                    && skippedPerOrderedStream.size() >= maxSkippedStreams
+                    && !skippedPerOrderedStream.containsKey(item.data.streamKey().id())) {
                 break;
             }
             newCumulativeTsn = tsn;
@@ -673,6 +691,17 @@ final class OutstandingData {
      * @return the I-FORWARD-TSN chunk
      */
     IForwardTsnChunk createIForwardTsn() {
+        return createIForwardTsn(Integer.MAX_VALUE);
+    }
+
+    /**
+     * Creates an I-FORWARD-TSN chunk naming at most {@code maxSkippedStreams} streams, stopping
+     * the new cumulative TSN as {@link #createForwardTsn(int)} does.
+     *
+     * @param maxSkippedStreams the largest number of skipped streams the chunk may carry
+     * @return the I-FORWARD-TSN chunk
+     */
+    IForwardTsnChunk createIForwardTsn(int maxSkippedStreams) {
         // Ordered by StreamKey's natural order (Ordered < Unordered, then by stream id).
         var skippedPerStream = new TreeMap<StreamKey, MessageId>();
         var newCumulativeTsn = lastCumulativeTsnAck;
@@ -684,6 +713,10 @@ final class OutstandingData {
             if (streamResetBreakpointTsns.contains(tsn)
                     || !tsn.equals(newCumulativeTsn.plus(1))
                     || !item.isAbandoned()) {
+                break;
+            }
+            if (skippedPerStream.size() >= maxSkippedStreams
+                    && !skippedPerStream.containsKey(item.data.streamKey())) {
                 break;
             }
             newCumulativeTsn = tsn;

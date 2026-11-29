@@ -21,6 +21,7 @@ import com.github.auties00.sctp.packet.SctpPacket;
 import com.github.auties00.sctp.packet.chunk.AbortChunk;
 import com.github.auties00.sctp.packet.chunk.HeartbeatAckChunk;
 import com.github.auties00.sctp.packet.chunk.HeartbeatRequestChunk;
+import com.github.auties00.sctp.packet.parameter.HeartbeatInfoParameter;
 import com.github.auties00.sctp.packet.chunk.ShutdownAckChunk;
 import com.github.auties00.sctp.packet.chunk.ShutdownCompleteChunk;
 import org.junit.jupiter.api.Test;
@@ -60,7 +61,7 @@ class VerificationTagValidationTest {
                 options.localPort(),
                 options.remotePort(),
                 options.mtu())
-                .add(new HeartbeatRequestChunk(List.of()))
+                .add(new HeartbeatRequestChunk(List.of(new HeartbeatInfoParameter(new byte[]{1, 2, 3, 4}))))
                 .build();
         socketA.handleInput(packet);
         assertEquals(ErrorKind.PARSE_FAILED, expectOnError(socketA.pollEvent()));
@@ -70,7 +71,7 @@ class VerificationTagValidationTest {
                 options.localPort(),
                 options.remotePort(),
                 options.mtu())
-                .add(new HeartbeatRequestChunk(List.of()))
+                .add(new HeartbeatRequestChunk(List.of(new HeartbeatInfoParameter(new byte[]{1, 2, 3, 4}))))
                 .build();
         socketA.handleInput(packet);
         assertEquals(ErrorKind.PARSE_FAILED, expectOnError(socketA.pollEvent()));
@@ -90,7 +91,7 @@ class VerificationTagValidationTest {
                 options.localPort(),
                 options.remotePort(),
                 options.mtu())
-                .add(new HeartbeatRequestChunk(List.of()))
+                .add(new HeartbeatRequestChunk(List.of(new HeartbeatInfoParameter(new byte[]{1, 2, 3, 4}))))
                 .build();
         socketA.handleInput(packet);
         var response = expectSentPacket(socketA.pollEvent());
@@ -103,7 +104,7 @@ class VerificationTagValidationTest {
                 options.localPort(),
                 options.remotePort(),
                 options.mtu())
-                .add(new HeartbeatRequestChunk(List.of()))
+                .add(new HeartbeatRequestChunk(List.of(new HeartbeatInfoParameter(new byte[]{1, 2, 3, 4}))))
                 .build();
         socketA.handleInput(packet);
         assertEquals(ErrorKind.PARSE_FAILED, expectOnError(socketA.pollEvent()));
@@ -164,7 +165,7 @@ class VerificationTagValidationTest {
                 options.localPort(),
                 options.remotePort(),
                 options.mtu())
-                .add(new HeartbeatRequestChunk(List.of()))
+                .add(new HeartbeatRequestChunk(List.of(new HeartbeatInfoParameter(new byte[]{1, 2, 3, 4}))))
                 .add(new AbortChunk(false, List.of()))
                 .build();
         socketA2.handleInput(packet);
