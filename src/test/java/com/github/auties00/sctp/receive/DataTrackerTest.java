@@ -23,6 +23,8 @@ import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.packet.chunk.SackChunk;
 import org.junit.jupiter.api.Test;
 
+import java.lang.management.ManagementFactory;
+import java.time.Duration;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -947,5 +949,39 @@ class DataTrackerTest {
         assertEquals(new TransmissionSequenceNumber(15), sack.cumulativeTsnAck());
         assertTrue(sack.gapAckBlocks().isEmpty());
         assertTrue(sack.duplicateTsns().isEmpty());
+    }
+
+    @Test
+    void updateRtoHalvesTheTimeoutUpToTheMaximumDelayedAck() {
+        var options = SctpOptions.defaults();
+        var d = new DataTracker(INITIAL_TSN, options);
+        var max = options.delayedAckMaxTimeout();
+        for (var rto : List.of(Duration.ofMillis(1), Duration.ofNanos(3), Duration.ofNanos(1_000_001),
+                Duration.ofMillis(120), Duration.ofMillis(399).plusNanos(7), max.multipliedBy(2),
+                max.multipliedBy(2).plusNanos(1), max.multipliedBy(2).minusNanos(1), Duration.ofSeconds(60),
+                Duration.ofSeconds(Long.MAX_VALUE / 2))) {
+            d.updateRto(rto);
+            var half = rto.dividedBy(2);
+            assertEquals(half.compareTo(max) <= 0 ? half : max, d.delayedAckTimeout(), "rto " + rto);
+        }
+    }
+
+    @Test
+    void updateRtoWithAnUnchangedTimeoutAllocatesNothing() {
+        var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        var d = new DataTracker(INITIAL_TSN, SctpOptions.defaults());
+        // The calculator returns this very instance on every SACK while the timeout stays clamped
+        var rto = Duration.ofMillis(120);
+        for (var i = 0; i < 20_000; i++) {
+            d.updateRto(rto);
+        }
+        var rounds = 10_000;
+        var before = threads.getCurrentThreadAllocatedBytes();
+        for (var i = 0; i < rounds; i++) {
+            d.updateRto(rto);
+        }
+        var allocated = threads.getCurrentThreadAllocatedBytes() - before;
+        assertTrue(allocated < 1_024, rounds + " updates with the same timeout allocated " + allocated + " bytes");
+        assertEquals(Duration.ofMillis(60), d.delayedAckTimeout());
     }
 }

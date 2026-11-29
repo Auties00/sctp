@@ -119,6 +119,19 @@ public final class DataTracker {
     private final Duration delayedAckMaxTimeout;
 
     /**
+     * {@link #delayedAckMaxTimeout} in nanoseconds, saturated at {@link Long#MAX_VALUE}.
+     */
+    private final long delayedAckMaxTimeoutNanos;
+
+    /**
+     * The retransmission timeout last passed to {@link #updateRto(Duration)}, or {@code null}
+     * before the first call. The retransmission timeout calculator hands back the same instance
+     * while the timeout does not move, as on every SACK of a path whose timeout stays clamped,
+     * so an identical one leaves the delayed ack timer as it is.
+     */
+    private Duration lastRto;
+
+    /**
      * Creates a new tracker.
      *
      * @param peerInitialTsn the peer's initial TSN
@@ -135,18 +148,44 @@ public final class DataTracker {
                 OptionalInt.of(0),
                 Optional.empty());
         this.delayedAckMaxTimeout = options.delayedAckMaxTimeout();
+        this.delayedAckMaxTimeoutNanos = saturatedNanos(delayedAckMaxTimeout);
     }
 
     /**
      * Updates the delayed ack timer duration from the current retransmission timeout: RTO/2, or
-     * the maximum delayed ack timeout, whatever is smallest.
+     * the maximum delayed ack timeout, whatever is smallest. Called for every SACK that measures
+     * a round-trip time, so it allocates nothing while the timeout does not move, and never goes
+     * through {@link Duration#dividedBy(long)}, which divides through {@code BigDecimal}.
      *
      * @param rto the current retransmission timeout
      */
     public void updateRto(Duration rto) {
-        var halfRto = rto.dividedBy(2);
-        var delayedAckTmo = halfRto.compareTo(delayedAckMaxTimeout) <= 0 ? halfRto : delayedAckMaxTimeout;
-        delayedAckTimer.setDuration(delayedAckTmo);
+        if (rto == lastRto) {
+            return;
+        }
+        lastRto = rto;
+        // Integer division truncates toward zero, as dividedBy's RoundingMode.DOWN does
+        var halfRtoNanos = saturatedNanos(rto) / 2;
+        delayedAckTimer.setDuration(halfRtoNanos >= delayedAckMaxTimeoutNanos
+                ? delayedAckMaxTimeout
+                : Duration.ofNanos(halfRtoNanos));
+    }
+
+    /**
+     * Returns the duration the delayed ack timer starts with, before any backoff.
+     *
+     * @return the delayed ack timeout
+     */
+    Duration delayedAckTimeout() {
+        return delayedAckTimer.duration();
+    }
+
+    private static long saturatedNanos(Duration duration) {
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
     }
 
     /**
