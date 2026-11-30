@@ -403,6 +403,60 @@ class SctpSocketHooksTest {
     }
 
     @Test
+    @DisplayName("a timed send waiting for room another stream took ends as soon as its cancellation condition holds and the awaiters are woken")
+    void cancelledTrySend() throws Exception {
+        var pipe = PipeEnd.pair();
+        var sockets = crossingPair(pipe,
+                builder(pipe[0], "A").maxSendBufferSize(20_000).perStreamSendQueueLimit(20_000),
+                builder(pipe[1], "Z"));
+        try {
+            var filler = sockets[0].selectStream(STREAM);
+            var other = sockets[0].selectStream(StreamId.of(3));
+            pipe[0].holding = true;
+            while (filler.prepareSend(BINARY).trySend(ByteBuffer.wrap(new byte[2_000]))) {
+                assertTrue(filler.bufferedAmount() <= 22_000);
+            }
+            // The other stream holds nothing: only the association-wide buffer is full
+            assertEquals(0, other.bufferedAmount());
+            var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+            var outcome = new java.util.concurrent.atomic.AtomicReference<Object>();
+            var started = System.nanoTime();
+            var waiter = Thread.ofVirtual().start(() -> {
+                try {
+                    outcome.set(other.prepareSend(BINARY)
+                            .trySend(ByteBuffer.wrap(new byte[100]), Duration.ofSeconds(20), cancelled::get));
+                } catch (Exception exception) {
+                    outcome.set(exception);
+                }
+            });
+            Thread.sleep(200);
+            assertTrue(waiter.isAlive(), "the send ended before it was cancelled: " + outcome.get());
+            // A wake without the condition keeps the send waiting
+            other.wakeAwaiters();
+            Thread.sleep(100);
+            assertTrue(waiter.isAlive(), "a wake alone ended the send: " + outcome.get());
+            cancelled.set(true);
+            other.wakeAwaiters();
+            waiter.join(TIMEOUT);
+            assertFalse(waiter.isAlive(), "the cancelled send never ended");
+            assertEquals(Boolean.FALSE, outcome.get());
+            assertTrue(System.nanoTime() - started < 5_000_000_000L, "the send ran into its timeout");
+            assertEquals(0, other.bufferedAmount(), "the cancelled message joined the stream");
+            assertFalse(other.prepareSend(BINARY).trySend(ByteBuffer.wrap(new byte[100]), TIMEOUT, () -> true),
+                    "a condition that holds already ends the wait at once");
+            assertThrows(NullPointerException.class,
+                    () -> other.prepareSend(BINARY).trySend(ByteBuffer.wrap(new byte[100]), TIMEOUT, null));
+            pipe[0].holding = false;
+            assertTrue(filler.awaitBufferedAmount(0, TIMEOUT));
+            assertTrue(other.prepareSend(BINARY).trySend(ByteBuffer.wrap(new byte[100]), TIMEOUT, () -> true),
+                    "a message that finds room is accepted whatever the condition returns");
+        } finally {
+            sockets[0].close();
+            sockets[1].close();
+        }
+    }
+
+    @Test
     @DisplayName("a peer ABORT reports its cause codes, 12 for a user-initiated abort")
     void abortCauseCodes() throws Exception {
         var pipe = PipeEnd.pair();

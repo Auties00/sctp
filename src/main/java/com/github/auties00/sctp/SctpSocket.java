@@ -1330,7 +1330,8 @@ public final class SctpSocket implements AutoCloseable {
 
         /**
          * Wakes every thread blocked in this socket's
-         * {@link #awaitBufferedAmount(int, Duration, BooleanSupplier)}, so each evaluates its
+         * {@link #awaitBufferedAmount(int, Duration, BooleanSupplier)} or
+         * {@link SendRequest#trySend(ByteBuffer, Duration, BooleanSupplier)}, so each evaluates its
          * cancellation condition again; a thread whose condition still returns {@code false}
          * keeps waiting. Never blocks for longer than it takes to acquire the socket's lock.
          */
@@ -1404,6 +1405,38 @@ public final class SctpSocket implements AutoCloseable {
          * @throws IllegalArgumentException    if {@code timeout} is negative
          */
         boolean trySend(ByteBuffer payload, Duration timeout)
+                throws SendException, AssociationAbortedException, InterruptedException;
+
+        /**
+         * Sends the message as {@link #trySend(ByteBuffer, Duration)} does, also giving up once
+         * {@code cancelled} returns {@code true}. A sender waiting for room in the send buffer,
+         * which every stream of the association shares, passes the condition that stops it, such
+         * as its channel starting to close, and the thread that makes it true calls
+         * {@link Stream#wakeAwaiters()} afterwards.
+         *
+         * <p>{@code cancelled} is evaluated, after an attempt to enqueue that found no room,
+         * before the first wait and after every wake-up, by the waiting thread while it holds
+         * the socket's lock: it must be fast, must not block and must not call into this socket
+         * or take a lock that a thread calling into this socket may hold. A condition made true
+         * before {@link Stream#wakeAwaiters()} is called is never missed. A message that finds
+         * room is accepted whatever the condition returns.
+         *
+         * @param payload   the payload; the remaining bytes are handed over to the socket when
+         *                  the message is accepted and must not be modified afterwards
+         * @param timeout   how long to wait for room at most
+         * @param cancelled the condition that ends the wait early
+         * @return true if the message was accepted into the send buffer, false if the buffer had
+         *         no room for it within {@code timeout} or before {@code cancelled} returned
+         *         {@code true}
+         * @throws SendException               if the message fails validation, as
+         *                                     {@link #trySend(ByteBuffer)} reports it
+         * @throws AssociationAbortedException if the association is dead or dies while waiting
+         * @throws InterruptedException        if the calling thread is interrupted while waiting
+         * @throws NullPointerException        if {@code payload}, {@code timeout} or
+         *                                     {@code cancelled} is {@code null}
+         * @throws IllegalArgumentException    if {@code timeout} is negative
+         */
+        boolean trySend(ByteBuffer payload, Duration timeout, BooleanSupplier cancelled)
                 throws SendException, AssociationAbortedException, InterruptedException;
 
         /**
@@ -2125,7 +2158,14 @@ public final class SctpSocket implements AutoCloseable {
         @Override
         public boolean trySend(ByteBuffer payload, Duration timeout)
                 throws SendException, AssociationAbortedException, InterruptedException {
+            return trySend(payload, timeout, NEVER_CANCELLED);
+        }
+
+        @Override
+        public boolean trySend(ByteBuffer payload, Duration timeout, BooleanSupplier cancelled)
+                throws SendException, AssociationAbortedException, InterruptedException {
             Objects.requireNonNull(payload, "payload");
+            Objects.requireNonNull(cancelled, "cancelled");
             var remainingNanos = saturatedNanos(timeout);
             var message = new Message(streamId, payloadProtocol, payload);
             var options = engineOptions().build();
@@ -2138,7 +2178,7 @@ public final class SctpSocket implements AutoCloseable {
                         if (enqueueOnceLocked(message, options, callbacks)) {
                             return true;
                         }
-                        if (remainingNanos <= 0) {
+                        if (remainingNanos <= 0 || cancelled.getAsBoolean()) {
                             return false;
                         }
                         remainingNanos = changed.awaitNanos(remainingNanos);
