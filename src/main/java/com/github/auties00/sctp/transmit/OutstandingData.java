@@ -117,7 +117,7 @@ final class OutstandingData {
             }
 
             outstandingData.pollFirst();
-            lastCumulativeTsnAck = lastCumulativeTsnAck.plus(1);
+            lastCumulativeTsnAck = tsn;
         }
         // Only keep breakpoints past the cumulative TSN ack.
         streamResetBreakpointTsns.removeIf(b -> b.compareTo(cumulativeTsnAck.plus(1)) <= 0);
@@ -132,6 +132,8 @@ final class OutstandingData {
         //   advisory.
         //
         // Note that when NR-SACK is supported, this can be handled differently.
+        // Acking a chunk leaves it in the queue, so the next TSN holds for every block
+        var next = gapAckBlocks.isEmpty() ? null : nextTsn();
         for (var block : gapAckBlocks) {
             var start = cumulativeTsnAck.plus(block.start());
             var end = cumulativeTsnAck.plus(block.end());
@@ -140,7 +142,7 @@ final class OutstandingData {
                 start = firstUnacked;
             }
             var tsn = start;
-            while (tsn.compareTo(end) <= 0 && tsn.compareTo(nextTsn()) < 0) {
+            while (tsn.compareTo(end) <= 0 && tsn.compareTo(next) < 0) {
                 ackChunk(tsn, ackInfo);
                 tsn = tsn.plus(1);
             }
@@ -458,7 +460,7 @@ final class OutstandingData {
      * @return the next TSN
      */
     TransmissionSequenceNumber nextTsn() {
-        return highestOutstandingTsn().plus(1);
+        return lastCumulativeTsnAck.plus(outstandingData.size() + 1);
     }
 
     /**

@@ -405,11 +405,19 @@ public final class Socket implements AutoCloseable {
      * @return the next fully reassembled message, or an empty optional if there is none
      */
     public Optional<Message> nextMessage() {
+        return Optional.ofNullable(pollMessage());
+    }
+
+    /**
+     * Retrieves the next received message as {@link #nextMessage()} does, without wrapping it:
+     * the form the blocking socket takes every message through, so receiving allocates no
+     * optional per message.
+     *
+     * @return the next fully reassembled message, or {@code null} if there is none
+     */
+    public Message pollMessage() {
         var tcb = association.tcb();
-        if (tcb == null) {
-            return Optional.empty();
-        }
-        return Optional.ofNullable(tcb.reassemblyQueue().nextMessage());
+        return tcb == null ? null : tcb.reassemblyQueue().nextMessage();
     }
 
     /**
@@ -503,8 +511,11 @@ public final class Socket implements AutoCloseable {
      */
     private void handleChunks(SocketTime now, SctpPacket parsed) {
         association.shutdownHandler.maybeSendShutdownOnPacketReceived(now, parsed.chunks());
+        // By index: an iterator per received packet is one more object on the receive path
+        var received = parsed.chunks();
         chunks:
-        for (var chunk : parsed.chunks()) {
+        for (int index = 0, count = received.size(); index < count; index++) {
+            var chunk = received.get(index);
             switch (chunk) {
                 case DataChunk(TransmissionSequenceNumber tsn, DataFragment data) ->
                         association.dataHandler.handleData(now, tsn, data);

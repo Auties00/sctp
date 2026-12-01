@@ -62,6 +62,11 @@ public final class SendQueue {
     private final ThresholdWatcher bufferedAmount;
     private OutgoingMessageId currentMessageId;
     private final StreamScheduler scheduler;
+    /**
+     * The size of the fragment to produce from the stream
+     * {@link #getStreamToProduceFrom(SocketTime, int)} last returned.
+     */
+    private int producedBytes;
     private final LinkedHashMap<StreamId, OutgoingStream> streams;
     private final EventSink events;
 
@@ -247,15 +252,21 @@ public final class SendQueue {
                 : item.remainingSize + 1;
     }
 
-    private StreamScheduler.Candidate getStreamToProduceFrom(SocketTime now, int maxSize) {
+    /**
+     * Picks the stream to produce the next fragment from and accepts the scheduler's proposal
+     * for it, dropping the expired messages it meets on the way.
+     *
+     * @return the stream, whose fragment size is left in {@link #producedBytes}, or {@code null}
+     *         if nothing can be produced
+     */
+    private StreamId getStreamToProduceFrom(SocketTime now, int maxSize) {
         while (true) {
             // While the started messages fill the limit, the scheduler proposes a started message
             // or a new one that fits.
-            var peeked = scheduler.peek(maxSize, newMessageAllowance());
-            if (peeked == null) {
+            var streamId = scheduler.peekStream(maxSize, newMessageAllowance());
+            if (streamId == null) {
                 return null;
             }
-            var streamId = peeked.streamId();
             var stream = streams.get(streamId);
             var item = stream.items.getFirst();
             if (item.attributes.expiresAt().compareTo(now) <= 0) {
@@ -278,7 +289,7 @@ public final class SendQueue {
                         stream.priority, enableMessageInterleaving);
                 continue;
             }
-            var bytes = peeked.bytes();
+            var bytes = scheduler.peekedBytes();
             if (item.streaming != null && !item.streaming.finished) {
                 var available = item.remainingSize;
                 if (available == 0) {
@@ -302,7 +313,8 @@ public final class SendQueue {
                 bytes = Math.min(bytes, available);
             }
             scheduler.accept(streamId, bytes);
-            return new StreamScheduler.Candidate(streamId, bytes);
+            producedBytes = bytes;
+            return streamId;
         }
     }
 
@@ -544,12 +556,11 @@ public final class SendQueue {
      * @return the produced fragment, or {@code null} if there is nothing to send
      */
     public DataToSend produce(SocketTime now, int maxSize) {
-        var peeked = getStreamToProduceFrom(now, maxSize);
-        if (peeked == null) {
+        var streamId = getStreamToProduceFrom(now, maxSize);
+        if (streamId == null) {
             return null;
         }
-        var streamId = peeked.streamId();
-        var size = peeked.bytes();
+        var size = producedBytes;
 
         var stream = streams.get(streamId);
         var item = stream.items.getFirst();

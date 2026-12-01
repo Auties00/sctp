@@ -23,6 +23,9 @@ import com.github.auties00.sctp.timer.BackoffTimer;
 import com.github.auties00.sctp.association.EventSink;
 import com.github.auties00.sctp.jfr.AssociationStateEvent;
 import com.github.auties00.sctp.packet.SctpPacket;
+import com.github.auties00.sctp.transmit.ChunkProducer;
+import com.github.auties00.sctp.transmit.DataToSend;
+import com.github.auties00.sctp.transmit.MessageRef;
 import com.github.auties00.sctp.transmit.SendQueue;
 
 import java.time.Duration;
@@ -64,6 +67,13 @@ final class Association {
      * retransmission queue.
      */
     final SendQueue sendQueue;
+
+    /**
+     * What {@link #sendBufferedPacketsWith(SocketTime, SctpPacket.Builder)} hands the
+     * retransmission queue to backfill a packet from {@link #sendQueue}; one object for the
+     * association, so a flush allocates no closure.
+     */
+    private final SendQueueProducer producer = new SendQueueProducer();
 
     /**
      * The heartbeat state of the association.
@@ -322,7 +332,26 @@ final class Association {
      * @param now     the current time
      * @param builder the packet builder, either empty or with only control chunks
      */
+    /**
+     * Produces from {@link #sendQueue} at the time of the flush under way.
+     */
+    private final class SendQueueProducer implements ChunkProducer {
+        /**
+         * The time of the flush under way, set before each use.
+         */
+        private SocketTime now;
+
+        @Override
+        public DataToSend produce(int maxSize, List<MessageRef> messagesToDiscard) {
+            for (var message : messagesToDiscard) {
+                sendQueue.discard(message.streamId(), message.messageId());
+            }
+            return sendQueue.produce(now, maxSize);
+        }
+    }
+
     void sendBufferedPacketsWith(SocketTime now, SctpPacket.Builder builder) {
+        var producer = this.producer;
         // Control chunks (SACK, FORWARD-TSN, RE-CONFIG) are added to the first packet only,
         // matching upstream; the flag is re-armed when a streaming message expires mid-flush, so
         // the FORWARD-TSN abandoning it goes out in this flush instead of waiting for the next.
@@ -370,15 +399,11 @@ final class Association {
                                 builder);
                     }
                 }
+                producer.now = now;
                 var chunks = tcb.retransmissionQueue().getChunksToSend(
                         now,
                         builder.bytesRemaining(),
-                        (maxSize, discard) -> {
-                            for (var message : discard) {
-                                sendQueue.discard(message.streamId(), message.messageId());
-                            }
-                            return sendQueue.produce(now, maxSize);
-                        });
+                        producer);
 
                 // Streaming messages that expired after producing fragments must be abandoned
                 // through the partial-reliability machinery: the receiver holds their unfinished
@@ -401,7 +426,8 @@ final class Association {
                     heartbeat.interval.start(now);
                 }
 
-                for (var chunk : chunks) {
+                for (int index = 0, count = chunks.size(); index < count; index++) {
+                    var chunk = chunks.get(index);
                     builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data()));
                 }
             }

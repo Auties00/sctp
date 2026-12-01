@@ -35,6 +35,10 @@ import java.util.Set;
 final class StreamScheduler {
     private final int maxPayloadBytes;
     private ActiveStream currentStream; // nullable
+    /**
+     * The byte count of the last proposal of {@link #peekStream(int, long)}.
+     */
+    private int peekedBytes;
     private long systemVirtualTime;
     private final Map<StreamId, ActiveStream> activeStreams;
     /**
@@ -155,6 +159,20 @@ final class StreamScheduler {
      *         stream is eligible
      */
     Candidate peek(int maxSize, long newMessageAllowance) {
+        var streamId = peekStream(maxSize, newMessageAllowance);
+        return streamId == null ? null : new Candidate(streamId, peekedBytes);
+    }
+
+    /**
+     * Proposes a stream as {@link #peek(int, long)} does, without an object for the proposal: the
+     * form the send queue calls for every fragment it produces.
+     *
+     * @param maxSize             the available space, in bytes
+     * @param newMessageAllowance as for {@link #peek(int, long)}
+     * @return the stream to produce from, whose byte count {@link #peekedBytes()} returns, or null
+     *         if no active stream is eligible
+     */
+    StreamId peekStream(int maxSize, long newMessageAllowance) {
         var activeStream = currentStream;
         if (activeStream == null || activeStream.admissionCost() > newMessageAllowance) {
             activeStream = first(newMessageAllowance);
@@ -162,8 +180,18 @@ final class StreamScheduler {
         if (activeStream == null) {
             return null;
         }
+        peekedBytes = Math.min(activeStream.bytesRemaining, maxSize);
+        return activeStream.streamId;
+    }
 
-        return new Candidate(activeStream.streamId, Math.min(activeStream.bytesRemaining, maxSize));
+    /**
+     * Returns the number of bytes to produce from the stream the last
+     * {@link #peekStream(int, long)} proposed.
+     *
+     * @return the byte count of the last proposal
+     */
+    int peekedBytes() {
+        return peekedBytes;
     }
 
     /**

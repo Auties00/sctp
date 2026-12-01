@@ -1582,10 +1582,10 @@ public final class SctpSocket implements AutoCloseable {
         try {
             while (true) {
                 throwIfDeliveringLocked();
-                var message = engine.nextMessage();
-                if (message.isPresent()) {
+                var message = engine.pollMessage();
+                if (message != null) {
                     onMessageRetrievedLocked();
-                    return lentMessage(message.get());
+                    return lentMessage(message);
                 }
                 throwIfDeadLocked();
                 messageReady.await();
@@ -1616,10 +1616,10 @@ public final class SctpSocket implements AutoCloseable {
         try {
             while (true) {
                 throwIfDeliveringLocked();
-                var message = engine.nextMessage();
-                if (message.isPresent()) {
+                var message = engine.pollMessage();
+                if (message != null) {
                     onMessageRetrievedLocked();
-                    return lentMessage(message.get());
+                    return lentMessage(message);
                 }
                 throwIfDeadLocked();
                 if (remainingNanos <= 0) {
@@ -2928,10 +2928,10 @@ public final class SctpSocket implements AutoCloseable {
             deliveringThread = Thread.currentThread();
             try {
                 while (true) {
-                    var next = engine.nextMessage();
-                    if (next.isPresent()) {
+                    var next = engine.pollMessage();
+                    if (next != null) {
                         onMessageRetrievedLocked();
-                        var message = lentMessage(next.get());
+                        var message = lentMessage(next);
                         lock.unlock();
                         try {
                             handler.onMessage(message);
@@ -3489,7 +3489,9 @@ public final class SctpSocket implements AutoCloseable {
      * @param callbacks the callbacks to run
      */
     private static void runCallbacks(List<Runnable> callbacks) {
-        for (var callback : callbacks) {
+        // By index: most dispatches collect no callback, and an iterator over none is still an object
+        for (int index = 0, count = callbacks.size(); index < count; index++) {
+            var callback = callbacks.get(index);
             try {
                 callback.run();
             } catch (Throwable throwable) {
