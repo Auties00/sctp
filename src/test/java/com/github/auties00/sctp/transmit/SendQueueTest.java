@@ -1172,4 +1172,54 @@ class SendQueueTest {
         assertFalse(first.data().streamKey().id().equals(next.data().streamKey().id()));
         assertTrue(next.data().isBeginning());
     }
+
+    @Test
+    void interleavingSendsAMessageThatFitsOneFragmentWhateverTheLimit() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        q.enableMessageInterleaving(true);
+        // One 100-fragment message takes the whole limit.
+        q.limitInterleavedMessages(2 * 100 * MTU);
+        add(q, new StreamId(1), PPID, new byte[100 * MTU]);
+        var first = q.produce(START_TIME, MTU);
+        assertNotNull(first);
+        assertEquals(1, first.data().streamKey().id().value());
+        // A message of one fragment is complete on arrival, so the limit does not hold it; one of
+        // two fragments, and an unfinished streaming message, would wait in the reassembly buffer.
+        add(q, new StreamId(2), PPID, new byte[11]);
+        add(q, new StreamId(3), PPID, new byte[2 * MTU]);
+        var streaming = q.addStreaming(START_TIME, new StreamId(4), PPID, SendOptions.defaults());
+        assertTrue(q.pushStreaming(streaming, new byte[11]));
+        var small = -1;
+        var produced = 1;
+        DataToSend chunk;
+        while ((chunk = q.produce(START_TIME, MTU)) != null) {
+            produced++;
+            var stream = chunk.data().streamKey().id().value();
+            if (stream == 2) {
+                assertTrue(chunk.data().isBeginning() && chunk.data().isEnd());
+                small = produced;
+            } else if (stream != 1) {
+                assertTrue(produced > 100, "stream " + stream + " started within a full limit, at fragment " + produced);
+            }
+        }
+        assertTrue(small > 0 && small <= 4, "the one-fragment message was fragment " + small + " of " + produced);
+    }
+
+    @Test
+    void interleavingHoldsAMessageThatDoesNotFitTheRoomOfTheFragment() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        q.enableMessageInterleaving(true);
+        q.limitInterleavedMessages(2 * 100 * MTU);
+        add(q, new StreamId(1), PPID, new byte[100 * MTU]);
+        assertNotNull(q.produce(START_TIME, MTU));
+        add(q, new StreamId(2), PPID, new byte[200]);
+        // The packet has room for 100 bytes: the 200-byte message would be started, not sent whole.
+        var chunk = q.produce(START_TIME, 100);
+        assertNotNull(chunk);
+        assertEquals(1, chunk.data().streamKey().id().value());
+        chunk = q.produce(START_TIME, MTU);
+        assertNotNull(chunk);
+        assertEquals(2, chunk.data().streamKey().id().value());
+        assertTrue(chunk.data().isBeginning() && chunk.data().isEnd());
+    }
 }

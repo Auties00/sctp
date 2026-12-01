@@ -170,7 +170,8 @@ public final class SendQueue {
      * one included, fit in half of the announced window; the other half covers the fragments in
      * flight and the assembled messages the reader has not taken yet. A message is always started
      * when no other is, so a message larger than the limit is still sent, alone, as it would be
-     * without interleaving.
+     * without interleaving. A message that fits the fragment being produced is sent whatever the
+     * limit: it is complete on arrival, so it never waits in the reassembly buffer.
      *
      * @param peerReceiveWindow the receiver window the peer announced at association setup, in
      *                          bytes, as an unsigned value
@@ -262,13 +263,27 @@ public final class SendQueue {
     private StreamId getStreamToProduceFrom(SocketTime now, int maxSize) {
         while (true) {
             // While the started messages fill the limit, the scheduler proposes a started message
-            // or a new one that fits.
-            var streamId = scheduler.peekStream(maxSize, newMessageAllowance());
+            // or a new one that fits. A new message that fits this fragment is sent whole, with its
+            // beginning and its end, so the receiver never holds a part of it: it is proposed
+            // whatever the limit, or a short message would wait for a long one on another stream.
+            var allowance = newMessageAllowance();
+            var streamId = scheduler.peekStream(maxSize, Math.max(allowance, maxSize));
             if (streamId == null) {
                 return null;
             }
             var stream = streams.get(streamId);
             var item = stream.items.getFirst();
+            if (item.streaming != null && !item.streaming.finished && item.remainingOffset == 0
+                    && schedulerBytes(item) > allowance) {
+                // An unfinished streaming message never ends with its first fragment, so it is
+                // started only within the limit.
+                streamId = scheduler.peekStream(maxSize, allowance);
+                if (streamId == null) {
+                    return null;
+                }
+                stream = streams.get(streamId);
+                item = stream.items.getFirst();
+            }
             if (item.attributes.expiresAt().compareTo(now) <= 0) {
                 // Oops, this entire message has already expired. Try the next one.
                 bufferedAmount.subtract(item.remainingSize);
