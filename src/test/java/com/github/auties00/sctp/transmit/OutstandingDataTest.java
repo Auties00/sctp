@@ -28,6 +28,7 @@ import com.github.auties00.sctp.support.DataSequencer;
 import com.github.auties00.sctp.transmit.OutstandingData.ChunkStateEntry;
 import org.junit.jupiter.api.Test;
 
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -1343,5 +1344,71 @@ class OutstandingDataTest {
         assertEquals(List.of(new TransmissionSequenceNumber(0x00000000), new TransmissionSequenceNumber(0x00000001)),
                 second.stream().map(SentChunk::tsn).toList());
         assertFalse(buf.hasDataToBeRetransmitted());
+    }
+
+    /**
+     * The chunks outstanding in the two allocation tests below, a window a bulk transfer reaches.
+     */
+    private static final int WINDOW = 1_024;
+
+    /**
+     * The most one SACK may allocate while it acks or nacks nothing that is kept: its
+     * {@code AckInfo} and a few iterators, nothing per TSN it walks (a TSN per chunk of the window
+     * would be 16 KB).
+     */
+    private static final long MAX_BYTES_PER_SACK = 1_024;
+
+    private static OutstandingData fullWindow() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, new TransmissionSequenceNumber(9));
+        var seq = new DataSequencer(new StreamId(1));
+        for (var i = 0; i < WINDOW; i++) {
+            insert(buf, seq.ordered(bytes("a"), "BE"));
+        }
+        return buf;
+    }
+
+    @Test
+    void repeatedGapAckBlockAllocatesNothingPerAckedTsn() {
+        var buf = fullWindow();
+        // TSN 10 is missing; one block acks the other 1,023, as every SACK does until 10 arrives.
+        var cumulativeTsnAck = new TransmissionSequenceNumber(9);
+        var gab = List.of(new GapAckBlock(2, WINDOW));
+        for (var i = 0; i < 20_000; i++) {
+            buf.handleSack(cumulativeTsnAck, gab, false);
+        }
+        var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        var rounds = 2_000;
+        var before = threads.getCurrentThreadAllocatedBytes();
+        for (var i = 0; i < rounds; i++) {
+            buf.handleSack(cumulativeTsnAck, gab, false);
+        }
+        var perSack = (threads.getCurrentThreadAllocatedBytes() - before) / rounds;
+        assertTrue(perSack <= MAX_BYTES_PER_SACK, "a SACK with one gap ack block allocated " + perSack + " bytes");
+        assertEquals(1, buf.unackedItems());
+    }
+
+    @Test
+    void nackedRangeAllocatesNothingPerNackedTsn() {
+        var buf = fullWindow();
+        var cumulativeTsnAck = new TransmissionSequenceNumber(9);
+        // The first three SACKs queue every chunk that stays missing for retransmission, so the
+        // measured ones walk them with nothing to keep.
+        var warmup = 4;
+        var rounds = 500;
+        var blocks = new java.util.ArrayList<List<GapAckBlock>>();
+        for (var i = 0; i < warmup + rounds; i++) {
+            // Each SACK newly acks one more TSN from the top, so it nacks everything below it.
+            blocks.add(List.of(new GapAckBlock(WINDOW - i, WINDOW)));
+        }
+        var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        var before = 0L;
+        for (var i = 0; i < warmup + rounds; i++) {
+            if (i == warmup) {
+                before = threads.getCurrentThreadAllocatedBytes();
+            }
+            buf.handleSack(cumulativeTsnAck, blocks.get(i), false);
+        }
+        var perSack = (threads.getCurrentThreadAllocatedBytes() - before) / rounds;
+        assertTrue(perSack <= MAX_BYTES_PER_SACK, "a SACK that nacks a range allocated " + perSack + " bytes");
     }
 }

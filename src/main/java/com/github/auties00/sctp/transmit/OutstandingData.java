@@ -132,19 +132,19 @@ final class OutstandingData {
         //   advisory.
         //
         // Note that when NR-SACK is supported, this can be handled differently.
-        // Acking a chunk leaves it in the queue, so the next TSN holds for every block
-        var next = gapAckBlocks.isEmpty() ? null : nextTsn();
+        // Acking a chunk leaves it in the queue, so its size holds for every block
+        var size = outstandingData.size();
+        // The blocks are walked by their offset from the last cumulative TSN ack, the item at index
+        // offset - 1, and a TSN is built only for a chunk the block newly acks: every SACK repeats
+        // the chunks its predecessors gap-acked until the cumulative ack passes them.
+        long base = cumulativeTsnAck.value() - lastCumulativeTsnAck.value();
         for (var block : gapAckBlocks) {
-            var start = cumulativeTsnAck.plus(block.start());
-            var end = cumulativeTsnAck.plus(block.end());
-            var firstUnacked = lastCumulativeTsnAck.plus(1);
-            if (start.compareTo(firstUnacked) < 0) { // start.max(last_cumulative_tsn_ack + 1)
-                start = firstUnacked;
-            }
-            var tsn = start;
-            while (tsn.compareTo(end) <= 0 && tsn.compareTo(next) < 0) {
-                ackChunk(tsn, ackInfo);
-                tsn = tsn.plus(1);
+            var first = Math.max(base + block.start(), 1); // start.max(last_cumulative_tsn_ack + 1)
+            var last = Math.min(base + block.end(), size);
+            for (var offset = first; offset <= last; offset++) {
+                if (!outstandingData.get((int) offset - 1).isAcked()) {
+                    ackChunk(lastCumulativeTsnAck.plus((int) offset), ackInfo);
+                }
             }
         }
     }
@@ -176,22 +176,21 @@ final class OutstandingData {
             maxTsnToNack = cumulativeTsnAck.plus(lastBlockEnd);
         }
 
-        var prevBlockLastAcked = cumulativeTsnAck;
+        // The ranges are walked by their offset from the last cumulative TSN ack, the item at
+        // index offset - 1, so no TSN is built for a chunk that is only counted as missing. The
+        // offsets are serial (RFC 1982) differences widened to long, so they compare without
+        // wrapping.
+        long base = cumulativeTsnAck.value() - lastCumulativeTsnAck.value();
+        long maxOffsetToNack = maxTsnToNack.value() - lastCumulativeTsnAck.value();
+        var prevBlockLastAcked = base;
         for (var block : gapAckBlocks) {
-            var curBlockFirstAcked = cumulativeTsnAck.plus(block.start());
-            var from = prevBlockLastAcked.compareTo(lastCumulativeTsnAck) < 0
-                    ? lastCumulativeTsnAck // prev_block_last_acked.max(last_cumulative_tsn_ack)
-                    : prevBlockLastAcked;
-            var tsn = from.plus(1);
-            var limit = nextTsn();
-            // TSN comparisons lack transitivity; each upper bound must be evaluated individually
-            // to safely handle serial arithmetic wrapping.
-            while (tsn.compareTo(curBlockFirstAcked) < 0 && tsn.compareTo(maxTsnToNack) <= 0
-                    && tsn.compareTo(limit) < 0) {
-                ackInfo.hasPacketLoss |= nackChunk(tsn, false, !isInFastRecovery);
-                tsn = tsn.plus(1);
+            var first = Math.max(prevBlockLastAcked, 0) + 1; // prev_block_last_acked.max(last_cumulative_tsn_ack)
+            // Nacking a chunk may append a placeholder item, which the following blocks may reach
+            var last = Math.min(Math.min(base + block.start() - 1, maxOffsetToNack), outstandingData.size());
+            for (var offset = first; offset <= last; offset++) {
+                ackInfo.hasPacketLoss |= nackChunk((int) offset - 1, null, false, !isInFastRecovery);
             }
-            prevBlockLastAcked = cumulativeTsnAck.plus(block.end());
+            prevBlockLastAcked = base + block.end();
         }
 
         // Note that packets are not NACKED which are above the highest gap-ack-block (or above
@@ -200,7 +199,16 @@ final class OutstandingData {
     }
 
     private boolean nackChunk(TransmissionSequenceNumber tsn, boolean retransmitNow, boolean doFastRetransmit) {
-        var index = (int) (tsn.distanceTo(lastCumulativeTsnAck) - 1);
+        return nackChunk((int) (tsn.distanceTo(lastCumulativeTsnAck) - 1), tsn, retransmitNow, doFastRetransmit);
+    }
+
+    /**
+     * Nacks the item at {@code index}.
+     *
+     * @param tsn the TSN of that item, or null to build it only when the nack keeps it
+     */
+    private boolean nackChunk(int index, TransmissionSequenceNumber tsn, boolean retransmitNow,
+                              boolean doFastRetransmit) {
         var item = outstandingData.get(index);
         var wasOutstanding = item.isOutstanding();
 
@@ -216,15 +224,16 @@ final class OutstandingData {
             case NOTHING -> false;
             case RETRANSMIT -> {
                 assert item.state instanceof ItemState.QueuedForRetransmission;
+                var kept = tsn != null ? tsn : lastCumulativeTsnAck.plus(index + 1);
                 if (doFastRetransmit) {
-                    toBeFastRetransmitted.add(tsn);
+                    toBeFastRetransmitted.add(kept);
                 } else {
-                    toBeRetransmitted.add(tsn);
+                    toBeRetransmitted.add(kept);
                 }
                 yield true;
             }
             case ABANDON -> {
-                abandonAllFor(tsn);
+                abandonAllFor(tsn != null ? tsn : lastCumulativeTsnAck.plus(index + 1));
                 yield true;
             }
         };
