@@ -78,14 +78,16 @@ public final class SendQueue {
     private int activeStreamingCount;
 
     /**
-     * The streaming messages that expired after producing fragments but before producing their
-     * ending fragment: unlike regular messages, dropping them from the queue is not enough. The
-     * receiver holds an unfinished message and must be told to skip it. Collected here by the
-     * expiry branch of {@link #getStreamToProduceFrom(SocketTime, int)} and drained by the
-     * caller with {@link #takeExpiredStreamingMessages()}, which abandons them through the
-     * partial-reliability machinery of the retransmission queue.
+     * The messages, regular or streaming, that expired after producing fragments but before
+     * producing their ending fragment: unlike messages that never produced a fragment, dropping
+     * them from the queue is not enough. The receiver holds an unfinished message (even when every
+     * produced fragment was already acked and left the retransmission queue) and must be told to
+     * skip it, or an ordered stream blocks forever behind it. Collected here by the expiry branch
+     * of {@link #getStreamToProduceFrom(SocketTime, int)} and drained by the caller with
+     * {@link #takeExpiredStartedMessages()}, which abandons them through the partial-reliability
+     * machinery of the retransmission queue.
      */
-    private final List<StreamingMessage> expiredStreamingMessages = new ArrayList<>();
+    private final List<ExpiredMessage> expiredStartedMessages = new ArrayList<>();
 
     /**
      * The most bytes of messages that have produced a fragment but not their ending fragment
@@ -289,11 +291,15 @@ public final class SendQueue {
                 bufferedAmount.subtract(item.remainingSize);
                 stream.bufferedAmount.subtract(item.remainingSize);
                 addLifecycleEvents(events, item.attributes.lifecycleId());
-                if (item.streaming != null && item.streaming.hasProducedFragments()) {
+                if (item.mid != null) {
                     // The receiver holds this message's produced fragments but will never get
-                    // its ending fragment: hand the handle to the caller so the message is
+                    // its ending fragment: hand its wire identity to the caller so the message is
                     // abandoned through the partial-reliability machinery (FORWARD-TSN).
-                    expiredStreamingMessages.add(item.streaming);
+                    expiredStartedMessages.add(new ExpiredMessage(
+                            item.messageId,
+                            new StreamKey(item.attributes.unordered(), streamId),
+                            item.ssn != null ? item.ssn : new StreamSequenceNumber(0),
+                            item.mid));
                 }
                 markStreamingRemoved(item);
                 clearStarted(item);
@@ -334,20 +340,37 @@ public final class SendQueue {
     }
 
     /**
-     * Removes and returns the streaming messages that expired after producing at least one
-     * fragment, so that the caller can abandon them through the partial-reliability machinery of
-     * the retransmission queue: their handles still carry the wire identity captured when the
-     * first fragment was produced.
+     * Removes and returns the messages, regular or streaming, that expired after producing at
+     * least one fragment but not their ending fragment, so that the caller can abandon them
+     * through the partial-reliability machinery of the retransmission queue with the wire
+     * identity their first fragment was produced with.
      *
-     * @return the expired streaming messages, or an empty list
+     * @return the expired started messages, or an empty list
      */
-    public List<StreamingMessage> takeExpiredStreamingMessages() {
-        if (expiredStreamingMessages.isEmpty()) {
+    public List<ExpiredMessage> takeExpiredStartedMessages() {
+        if (expiredStartedMessages.isEmpty()) {
             return List.of();
         }
-        var taken = List.copyOf(expiredStreamingMessages);
-        expiredStreamingMessages.clear();
+        var taken = List.copyOf(expiredStartedMessages);
+        expiredStartedMessages.clear();
         return taken;
+    }
+
+    /**
+     * A message that expired in the send queue after producing at least one fragment but not its
+     * ending fragment, identified as its fragments were sent on the wire.
+     *
+     * @param messageId the internal identifier of the message
+     * @param streamKey the stream key (unordered flag and stream) the fragments were sent with
+     * @param ssn       the Stream Sequence Number the fragments were sent with (zero for unordered
+     *                  messages)
+     * @param mid       the Message ID (MID) the fragments were sent with
+     */
+    public record ExpiredMessage(
+            OutgoingMessageId messageId,
+            StreamKey streamKey,
+            StreamSequenceNumber ssn,
+            MessageId mid) {
     }
 
     /**

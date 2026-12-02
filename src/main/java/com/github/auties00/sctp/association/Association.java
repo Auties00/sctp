@@ -405,18 +405,18 @@ final class Association {
                         builder.bytesRemaining(),
                         producer);
 
-                // Streaming messages that expired after producing fragments must be abandoned
-                // through the partial-reliability machinery: the receiver holds their unfinished
-                // fragments and, without a FORWARD-TSN, would block the stream forever waiting
-                // for the ending fragment (even when every produced fragment was already acked).
-                var expiredStreaming = sendQueue.takeExpiredStreamingMessages();
-                if (!expiredStreaming.isEmpty()) {
-                    for (var expired : expiredStreaming) {
+                // Messages that expired after producing fragments must be abandoned through the
+                // partial-reliability machinery: the receiver holds their unfinished fragments
+                // and, without a FORWARD-TSN, would block the stream forever waiting for the
+                // ending fragment (even when every produced fragment was already acked).
+                var expiredStarted = sendQueue.takeExpiredStartedMessages();
+                if (!expiredStarted.isEmpty()) {
+                    for (var expired : expiredStarted) {
                         tcb.retransmissionQueue().abandonMessage(
                                 expired.messageId(),
                                 expired.streamKey(),
-                                expired.streamSequenceNumber(),
-                                expired.wireMessageId());
+                                expired.ssn(),
+                                expired.mid());
                     }
                     addControlChunks = true;
                 }
