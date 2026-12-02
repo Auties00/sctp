@@ -29,7 +29,6 @@ import com.github.auties00.sctp.packet.chunk.ShutdownCompleteChunk;
 import com.github.auties00.sctp.packet.cause.UserInitiatedAbortErrorCause;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
  * The graceful shutdown handling of the SCTP association: the local shutdown primitive, the
@@ -151,7 +150,7 @@ final class ShutdownHandler {
                         rto,
                         BackoffAlgorithm.EXPONENTIAL,
                         association.options.maxRetransmissions(),
-                        Optional.empty());
+                        association.options.maxTimerBackoffDuration());
                 t2Shutdown.start(now);
 
                 association.state(new State.ShutdownAckSent(t2Shutdown, tcb));
@@ -351,7 +350,7 @@ final class ShutdownHandler {
                 tcb.rto().rto(),
                 BackoffAlgorithm.EXPONENTIAL,
                 association.options.maxRetransmissions(),
-                Optional.empty());
+                association.options.maxTimerBackoffDuration());
         t2Shutdown.start(now);
 
         association.state(new State.ShutdownSent(t2Shutdown, tcb));
@@ -388,7 +387,7 @@ final class ShutdownHandler {
                 tcb.rto().rto(),
                 BackoffAlgorithm.EXPONENTIAL,
                 association.options.maxRetransmissions(),
-                Optional.empty());
+                association.options.maxTimerBackoffDuration());
         t2Shutdown.start(now);
 
         association.state(new State.ShutdownAckSent(t2Shutdown, tcb));

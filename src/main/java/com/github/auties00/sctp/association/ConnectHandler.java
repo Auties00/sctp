@@ -50,7 +50,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Optional;
 
 /**
  * The connection establishment handler: the active-open INIT/COOKIE-ECHO sequence, the
@@ -179,7 +178,7 @@ final class ConnectHandler {
                 association.options.t1InitTimeout(),
                 BackoffAlgorithm.EXPONENTIAL,
                 association.options.maxInitRetransmits(),
-                Optional.empty());
+                association.options.maxTimerBackoffDuration());
         t1Init.start(now);
         var initialTsn = new TransmissionSequenceNumber((int) association.random.nextLong(MIN_INITIAL_TSN, MAX_INITIAL_TSN));
         var verificationTag = (int) association.random.nextLong(MIN_VERIFICATION_TAG, MAX_VERIFICATION_TAG);
@@ -389,7 +388,7 @@ final class ConnectHandler {
                 association.options.t1CookieTimeout(),
                 BackoffAlgorithm.EXPONENTIAL,
                 association.options.maxInitRetransmits(),
-                Optional.empty());
+                association.options.maxTimerBackoffDuration());
         t1Cookie.start(now);
         association.sendQueue.reset();
         var tieTag = association.random.nextLong();

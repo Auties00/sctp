@@ -39,7 +39,6 @@ import com.github.auties00.sctp.transmit.RetransmissionQueue;
 import com.github.auties00.sctp.transmit.RetransmissionTimeoutCalculator;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.OptionalInt;
 
 /**
@@ -152,7 +151,7 @@ final class TransmissionControlBlock {
                 options.rtoInitial(),
                 BackoffAlgorithm.EXPONENTIAL,
                 OptionalInt.empty(),
-                Optional.empty());
+                options.maxTimerBackoffDuration());
         this.currentResetRequest = new ResetRequest.None();
         this.lastProcessedReqSeqNbr = peerInitialTsn.value() - 1; // wraps on underflow by design
         this.lastProcessedReqResult = ReconfigurationResponseParameter.Result.SUCCESS_NOTHING_TO_DO;

@@ -822,8 +822,8 @@ public final class SctpSocket implements AutoCloseable {
 
         /**
          * Caps how large the exponentially backed-off timers (T1-init, T1-cookie, T2-shutdown,
-         * T3-rtx) can grow. Lower caps recover faster from transient network issues but may
-         * require raising the retransmission limits (default: uncapped).
+         * T3-rtx, RE-CONFIG) can grow. Lower caps recover faster from transient network issues
+         * but may require raising the retransmission limits (default: uncapped).
          *
          * @param maxTimerBackoffDuration the upper bound on backed-off timeouts
          * @return this builder
