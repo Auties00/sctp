@@ -298,10 +298,17 @@ public final class SendQueue {
                 markStreamingRemoved(item);
                 clearStarted(item);
                 stream.items.pollFirst();
-                scheduler.setBytesRemaining(
-                        streamId,
-                        nextSchedulerBytes(stream),
-                        stream.priority, enableMessageInterleaving);
+                if (stream.pauseState == PauseState.PENDING) {
+                    // The reset was waiting for this part sent message to end: it never will, so
+                    // the stream is now ready to be reset.
+                    stream.pauseState = PauseState.PAUSED;
+                    scheduler.setBytesRemaining(streamId, 0, stream.priority, enableMessageInterleaving);
+                } else {
+                    scheduler.setBytesRemaining(
+                            streamId,
+                            nextSchedulerBytes(stream),
+                            stream.priority, enableMessageInterleaving);
+                }
                 continue;
             }
             var bytes = scheduler.peekedBytes();
