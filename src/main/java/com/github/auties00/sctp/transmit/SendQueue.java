@@ -45,8 +45,9 @@ import java.util.List;
  *
  * <p>Message IDs (MID), Stream Sequence Numbers (SSN) and Fragment Sequence Numbers (FSN) are
  * assigned lazily, when the first fragment of a message is produced, and messages are scheduled
- * across streams by a {@link StreamScheduler}: round-robin on message boundaries, or weighted
- * fair queuing per fragment when message interleaving (RFC 8260) is enabled.
+ * across streams by a {@link StreamScheduler}: weighted fair queuing with each stream's priority
+ * as its weight, on message boundaries, or per fragment when message interleaving (RFC 8260) is
+ * enabled.
  *
  * <p>The queue also tracks per-stream and total buffered amounts, emitting
  * {@link SocketEvent.BufferedAmountLow} and {@link SocketEvent.TotalBufferedAmountLow} events on
@@ -137,8 +138,8 @@ public final class SendQueue {
 
     /**
      * Enables or disables message interleaving (RFC 8260), which affects how streams are
-     * scheduled: weighted fair queuing per fragment when enabled, round-robin on message
-     * boundaries otherwise.
+     * scheduled: weighted fair queuing per fragment when enabled, on message boundaries
+     * otherwise.
      *
      * @param enable whether to enable message interleaving
      */

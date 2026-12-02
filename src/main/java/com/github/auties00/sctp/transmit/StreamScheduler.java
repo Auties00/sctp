@@ -72,20 +72,19 @@ final class StreamScheduler {
     }
 
     /**
-     * Updates the remaining number of bytes in the next following message in a stream. Weighted
-     * fair queuing is used when message interleaving (RFC 8260) is enabled, with the stream's
-     * priority as its weight; otherwise streams are scheduled round-robin on message boundaries
-     * and the priority is ignored.
+     * Updates the remaining number of bytes in the next following message in a stream. Streams
+     * are scheduled by weighted fair queuing (RFC 8260) with the stream's priority as its weight:
+     * per fragment when message interleaving is enabled, and on message boundaries otherwise, a
+     * started message being sent in full before another stream is proposed.
      *
      * @param streamId       the stream to update
      * @param bytesRemaining the remaining number of bytes in the stream's next message; zero
      *                       deactivates the stream
-     * @param priority       the stream's priority (unsigned 16-bit range); only used when
-     *                       {@code useWfq} is true
-     * @param useWfq         true for weighted fair queuing per fragment (message interleaving),
-     *                       false for round-robin scheduling on message boundaries
+     * @param priority       the stream's priority (unsigned 16-bit range), its scheduling weight
+     * @param interleaved    true to schedule per fragment (message interleaving), false to
+     *                       schedule on message boundaries
      */
-    void setBytesRemaining(StreamId streamId, int bytesRemaining, int priority, boolean useWfq) {
+    void setBytesRemaining(StreamId streamId, int bytesRemaining, int priority, boolean interleaved) {
         if (bytesRemaining == 0) {
             removeStream(streamId);
             return;
@@ -99,9 +98,8 @@ final class StreamScheduler {
         } else {
             root = remove(root, activeStream);
         }
-        activeStream.parameters = useWfq
-                ? new SchedulingParameters.WeightedFairQueuing(priority)
-                : SchedulingParameters.ROUND_ROBIN;
+        activeStream.weight = priority;
+        activeStream.interleaved = interleaved;
         activeStream.bytesRemaining = bytesRemaining;
         activeStream.scheduleNextChunk(Math.min(activeStream.bytesRemaining, maxPayloadBytes));
         root = insert(root, activeStream);
@@ -231,7 +229,7 @@ final class StreamScheduler {
             }
         } else {
             root = insert(root, activeStream);
-            if (activeStream.parameters instanceof SchedulingParameters.WeightedFairQueuing) {
+            if (activeStream.interleaved) {
                 // For non-interleaved streams, avoid rescheduling while still sending a message as
                 // it needs to be sent in full. For interleaved messaging, reschedule for every
                 // I-DATA chunk sent.
@@ -392,20 +390,13 @@ final class StreamScheduler {
     record Candidate(StreamId streamId, int bytes) {
     }
 
-    private sealed interface SchedulingParameters {
-        /**
-         * Round-robin parameters are stateless, so a single shared instance suffices.
-         */
-        RoundRobin ROUND_ROBIN = new RoundRobin();
-
-        record RoundRobin() implements SchedulingParameters {
-        }
-
-        record WeightedFairQueuing(int weight) implements SchedulingParameters {
-        }
-    }
-
     private static final class ActiveStream implements Comparable<ActiveStream> {
+        /**
+         * The virtual time a chunk of a stream of weight 1 costs without message interleaving;
+         * a power of two large enough that the cost at the largest weight, 65535, stays above 1.
+         */
+        static final long NON_INTERLEAVED_CHUNK_COST = 1L << 32;
+
         final StreamId streamId;
         /**
          * The treap priority: a node's is at least its children's.
@@ -421,7 +412,15 @@ final class StreamScheduler {
          * Whether the stream's next message is started, which makes it always eligible.
          */
         boolean started;
-        SchedulingParameters parameters;
+        /**
+         * The stream's weight, its priority.
+         */
+        int weight;
+        /**
+         * Whether the stream is scheduled per fragment (message interleaving) rather than on
+         * message boundaries.
+         */
+        boolean interleaved;
         /**
          * The virtual time at which the stream started its current chunk.
          */
@@ -435,7 +434,6 @@ final class StreamScheduler {
         ActiveStream(StreamId streamId, long systemVirtualTime, int priority) {
             this.streamId = streamId;
             this.priority = priority;
-            this.parameters = SchedulingParameters.ROUND_ROBIN;
             this.virtualStartTime = systemVirtualTime;
             this.virtualFinishTime = 0;
             this.bytesRemaining = 0;
@@ -475,15 +473,14 @@ final class StreamScheduler {
         }
 
         /**
-         * Calculates the virtual time cost of sending {@code bytes} given the stream's weight.
+         * Calculates the virtual time cost of sending {@code bytes} given the stream's weight: in
+         * proportion to the bytes when interleaved, and one fixed cost per chunk otherwise, so
+         * streams of equal weight are scheduled round-robin whatever the sizes of their
+         * messages.
          */
         long calculateVt(int bytes) {
-            var increment = switch (parameters) {
-                case SchedulingParameters.WeightedFairQueuing(int weight) ->
-                        (bytes * 1_000_000L) / Math.max(weight, 1);
-                case SchedulingParameters.RoundRobin() -> 1L;
-            };
-            return virtualStartTime + increment;
+            var units = interleaved ? bytes * 1_000_000L : NON_INTERLEAVED_CHUNK_COST;
+            return virtualStartTime + units / Math.max(weight, 1);
         }
 
         /**

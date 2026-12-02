@@ -24,6 +24,7 @@ import java.util.Objects;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StreamSchedulerTest {
     private static final int MTU = 1280;
@@ -496,5 +497,37 @@ class StreamSchedulerTest {
         // No more on SID=1
 
         assertNull(produce(s, MTU));
+    }
+
+    @Test
+    void weighsStreamsOnMessageBoundariesWithoutInterleaving() {
+        // Without message interleaving a stream's priority still weighs its share, while every
+        // message is produced in full before another stream is proposed.
+        var s = new StreamScheduler(MTU);
+        var high = new StreamId(1);
+        var low = new StreamId(2);
+        s.setBytesRemaining(high, 3 * MTU, 1024, false);
+        s.setBytesRemaining(low, 3 * MTU, 256, false);
+        var remaining = new int[]{3 * MTU, 3 * MTU, 3 * MTU};
+        var messages = new int[3];
+        StreamId current = null;
+        while (messages[1] < 40) {
+            var c = Objects.requireNonNull(produce(s, MTU));
+            var id = c.streamId().value();
+            if (current != null) {
+                assertEquals(current, c.streamId(), "a message was interrupted by another stream");
+            }
+            remaining[id] -= c.bytes();
+            if (remaining[id] == 0) {
+                messages[id]++;
+                remaining[id] = 3 * MTU;
+                current = null;
+                s.setBytesRemaining(c.streamId(), 3 * MTU, id == 1 ? 1024 : 256, false);
+            } else {
+                current = c.streamId();
+                s.setBytesRemaining(c.streamId(), remaining[id], id == 1 ? 1024 : 256, false);
+            }
+        }
+        assertTrue(messages[2] >= 9 && messages[2] <= 11, "low priority messages: " + messages[2]);
     }
 }
