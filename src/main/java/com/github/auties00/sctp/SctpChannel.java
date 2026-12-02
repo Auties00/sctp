@@ -642,8 +642,9 @@ public final class SctpChannel implements AutoCloseable {
         }
 
         /**
-         * Enables or disables RFC 8260 stream schedulers and user message interleaving
-         * (default: disabled).
+         * Enables or disables RFC 8260 user message interleaving (default: disabled); streams
+         * are scheduled by weighted fair queuing per fragment with it, on message boundaries
+         * without it.
          *
          * @param messageInterleaving whether message interleaving is negotiated
          * @return this builder

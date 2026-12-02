@@ -132,9 +132,8 @@ public interface SctpStream {
 
     /**
      * Sets the priority of this stream, used to schedule it against other streams when producing
-     * data. Without message interleaving (RFC 8260) streams are scheduled round-robin and the
-     * priority is ignored; with it, streams are scheduled by weighted fair queuing with the
-     * priority as the weight.
+     * data. Streams are scheduled by weighted fair queuing (RFC 8260) with the priority as the
+     * weight: on message boundaries, or per fragment when message interleaving is negotiated.
      *
      * @param priority the new priority, an unsigned 16-bit value
      * @return this stream, for chaining
