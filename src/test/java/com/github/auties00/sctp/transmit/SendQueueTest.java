@@ -301,6 +301,29 @@ class SendQueueTest {
     }
 
     @Test
+    void producesNothingElseUntilExpiredStartedMessageIsTaken() {
+        var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        var now = START_TIME;
+        q.add(
+                now,
+                new Message(new StreamId(1), new PayloadProtocolId(50), ByteBuffer.wrap(new byte[300])),
+                SendOptions.builder().lifetime(Duration.ofSeconds(1)).build());
+        add(q, new StreamId(2), new PayloadProtocolId(51), new byte[120]);
+        var first = q.produce(now, 100);
+        assertNotNull(first);
+        assertEquals(StreamKey.ordered(new StreamId(1)), first.data().streamKey());
+
+        // Without message interleaving the placeholder TSN abandoning the expired message must
+        // follow its last fragment, so no other fragment is produced before it is taken
+        now = now.plus(Duration.ofMillis(1001));
+        assertNull(q.produce(now, 100));
+        assertEquals(1, q.takeExpiredStartedMessages().size());
+        var next = q.produce(now, 100);
+        assertNotNull(next);
+        assertEquals(StreamKey.ordered(new StreamId(2)), next.data().streamKey());
+    }
+
+    @Test
     void discardPartialPackets() {
         var q = new SendQueue(MTU, SctpOptions.defaults(), new Events());
         add(q, new StreamId(1), new PayloadProtocolId(50), new byte[120]);
