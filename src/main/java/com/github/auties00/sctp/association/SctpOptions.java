@@ -134,9 +134,9 @@ import java.util.OptionalInt;
  * @param t1CookieTimeout                          T1-cookie timeout (default: 1 second)
  * @param t2ShutdownTimeout                        T2-shutdown timeout (default: 1 second)
  * @param maxTimerBackoffDuration                  for t1-init, t1-cookie, t2-shutdown, t3-rtx,
- *                                                 this value, if set, will be the upper bound on
- *                                                 how large the exponentially backed off timeout
- *                                                 can become. The lower the duration, the faster
+ *                                                 re-config, this value, if set, will be the upper
+ *                                                 bound on how large the exponentially backed off
+ *                                                 timeout can become. The lower the duration, the faster
  *                                                 the connection can recover on transient network
  *                                                 issues. Setting this value may require changing
  *                                                 {@code maxRetransmissions} and
