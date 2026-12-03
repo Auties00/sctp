@@ -17,7 +17,11 @@ package com.github.auties00.sctp.transmit;
 
 import com.github.auties00.sctp.LifecycleId;
 import com.github.auties00.sctp.timer.SocketTime;
+import com.github.auties00.sctp.PayloadProtocolId;
 import com.github.auties00.sctp.StreamId;
+import com.github.auties00.sctp.sequence.FragmentSequenceNumber;
+import com.github.auties00.sctp.sequence.MessageId;
+import com.github.auties00.sctp.sequence.StreamKey;
 import com.github.auties00.sctp.sequence.OutgoingMessageId;
 import com.github.auties00.sctp.sequence.StreamSequenceNumber;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
@@ -481,6 +485,28 @@ class OutstandingDataTest {
         var next = buf.createForwardTsn(100);
         assertEquals(new TransmissionSequenceNumber(9 + 200), next.newCumulativeTsn());
         assertEquals(new StreamId(100), next.skippedStreams().getFirst().streamId());
+    }
+
+    @Test
+    void forwardTsnReportsSkippedSequenceNumbersPastHalfTheirRange() {
+        // SSN 40000 and MID 2^31 + 5 are smaller than 0 in serial arithmetic: the chunk must
+        // still name them, the largest abandoned numbers of their stream
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, new TransmissionSequenceNumber(9));
+        var streamKey = StreamKey.ordered(new StreamId(1));
+        for (var i = 0; i < 2; i++) {
+            insertLimitedRtx(buf, new DataFragment(streamKey, new StreamSequenceNumber(40_000 + i),
+                    new MessageId(0x8000_0005 + i), new FragmentSequenceNumber(0), new PayloadProtocolId(53),
+                    bytes("a"), true, true), 0);
+        }
+        buf.nackAll();
+        assertTrue(buf.shouldSendForwardTsn());
+
+        var forward = buf.createForwardTsn();
+        assertEquals(List.of(new SkippedStream.ForwardTsn(new StreamId(1), new StreamSequenceNumber(40_001))),
+                forward.skippedStreams());
+        var iforward = buf.createIForwardTsn();
+        assertEquals(List.of(new SkippedStream.IForwardTsn(streamKey, new MessageId(0x8000_0006))),
+                iforward.skippedStreams());
     }
 
     @Test

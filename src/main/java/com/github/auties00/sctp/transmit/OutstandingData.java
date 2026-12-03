@@ -680,9 +680,10 @@ final class OutstandingData {
             newCumulativeTsn = tsn;
 
             if (item.data.streamKey().isOrdered()) {
-                var entry = skippedPerOrderedStream
-                        .computeIfAbsent(item.data.streamKey().id(), _ -> new StreamSequenceNumber(0));
-                if (item.data.ssn().compareTo(entry) > 0) {
+                // Starts from the first abandoned SSN: a fixed start such as 0 is larger, in serial
+                // arithmetic, than every SSN from 32769 up and would be reported instead of them.
+                var entry = skippedPerOrderedStream.get(item.data.streamKey().id());
+                if (entry == null || item.data.ssn().compareTo(entry) > 0) {
                     skippedPerOrderedStream.put(item.data.streamKey().id(), item.data.ssn());
                 }
             }
@@ -732,9 +733,9 @@ final class OutstandingData {
             }
             newCumulativeTsn = tsn;
 
-            var entry = skippedPerStream
-                    .computeIfAbsent(item.data.streamKey(), _ -> new MessageId(0));
-            if (item.data.mid().compareTo(entry) > 0) {
+            // Starts from the first abandoned MID, as createForwardTsn does with the SSN.
+            var entry = skippedPerStream.get(item.data.streamKey());
+            if (entry == null || item.data.mid().compareTo(entry) > 0) {
                 skippedPerStream.put(item.data.streamKey(), item.data.mid());
             }
         }
