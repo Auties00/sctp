@@ -261,9 +261,8 @@ public final class SendQueue {
      * for it, dropping the expired messages it meets on the way.
      *
      * @return the stream, whose fragment size is left in {@link #producedBytes}, or {@code null}
-     *         if nothing can be produced, or, without message interleaving, if it dropped a
-     *         message that had produced fragments, which must be abandoned before anything else
-     *         takes a TSN
+     *         if nothing can be produced, or if it dropped a message that had produced
+     *         fragments, which must be abandoned before anything else takes a TSN
      */
     private StreamId getStreamToProduceFrom(SocketTime now, int maxSize) {
         while (true) {
@@ -318,11 +317,14 @@ public final class SendQueue {
                             nextSchedulerBytes(stream),
                             stream.priority, enableMessageInterleaving);
                 }
-                if (item.mid != null && !enableMessageInterleaving) {
-                    // RFC 9260 section 6.9 gives a message's DATA fragments consecutive TSNs,
-                    // and the caller abandons this message with a placeholder taking the next
-                    // TSN: produce nothing more until it has, or that TSN would fall inside the
-                    // fragments of the next message.
+                if (item.mid != null) {
+                    // The caller abandons this message with a placeholder end taking the next
+                    // TSN: produce nothing more until it has. Without message interleaving, RFC
+                    // 9260 section 6.9 gives a message's DATA fragments consecutive TSNs, so that
+                    // TSN would otherwise fall inside the fragments of the next message. With
+                    // interleaving, a later message of the same stream would take a TSN before
+                    // the placeholder, and a FORWARD-TSN skipping the placeholder together with a
+                    // later abandoned message would also skip that message, which is not abandoned.
                     return null;
                 }
                 continue;
@@ -608,9 +610,9 @@ public final class SendQueue {
      *
      * @param now     the current time
      * @param maxSize the maximum payload size of the produced fragment, in bytes
-     * @return the produced fragment, or {@code null} if there is nothing to send, or, without
-     *         message interleaving, if a message that had produced fragments expired and must
-     *         first be abandoned with the messages {@link #takeExpiredStartedMessages()} returns
+     * @return the produced fragment, or {@code null} if there is nothing to send, or if a
+     *         message that had produced fragments expired and must first be abandoned with the
+     *         messages {@link #takeExpiredStartedMessages()} returns
      */
     public DataToSend produce(SocketTime now, int maxSize) {
         var streamId = getStreamToProduceFrom(now, maxSize);
