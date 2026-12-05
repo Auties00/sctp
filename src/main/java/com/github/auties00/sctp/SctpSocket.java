@@ -157,9 +157,9 @@ public final class SctpSocket implements AutoCloseable {
 
     /**
      * How long, in nanoseconds, {@link #close()}, {@link #shutdown(Duration)} and
-     * {@link #suspend(Duration)} wait for a transport write in progress on another thread before
-     * closing the transport under it: a write stalled on a transport the peer stopped reading
-     * ends only when the transport closes, so waiting for it without bound would hang the
+     * {@link #suspend(Duration)} wait for the queued packets to be written before closing the
+     * transport under a write still in progress: a write stalled on a transport the peer stopped
+     * reading ends only when the transport closes, so waiting for it without bound would hang the
      * socket's teardown.
      */
     private static final long CLOSING_WRITE_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
@@ -264,7 +264,8 @@ public final class SctpSocket implements AutoCloseable {
      * The socket's own reader, timer and writer threads, or {@code null} before they are created
      * (the reader stays {@code null} for a transport that pushes its packets in); written once,
      * before the threads start, and compared only against the current thread, so a stale
-     * {@code null} seen by any other thread can never match it.
+     * {@code null} seen by any other thread can never match it; a closing flush that sees no
+     * live writer writes the packets itself.
      */
     private Thread readerThread;
     private Thread timerThread;
@@ -1867,9 +1868,9 @@ public final class SctpSocket implements AutoCloseable {
      * Closes the socket abortively: an ABORT is sent if an association exists, the transport is
      * closed and the internal threads stop. Concurrently blocked calls observe the closure as an
      * {@link AssociationAbortedException}. Idempotent, and a no-op after a successful
-     * {@link #suspend(Duration)}; never throws. A transport write stalled on another thread
-     * delays the close by at most a second, after which the transport is closed under it and
-     * the ABORT may not be written.
+     * {@link #suspend(Duration)}; never throws. A stalled transport write delays the close by at
+     * most a second, after which the transport is closed under it and the ABORT may not be
+     * written.
      */
     @Override
     public void close() {
@@ -3028,6 +3029,10 @@ public final class SctpSocket implements AutoCloseable {
             ByteBuffer input;
             lock.lock();
             try {
+                if (terminated) {
+                    // A closing flush waits for this thread to have written the queued packets
+                    changed.signalAll();
+                }
                 while (pendingWrites.isEmpty() && deferredInput.isEmpty()) {
                     if (terminated || deathKind != null) {
                         return;
@@ -3279,13 +3284,46 @@ public final class SctpSocket implements AutoCloseable {
 
     /**
      * Writes the queued packets to the transport in FIFO order before the caller closes the
-     * transport, as {@link #flushWrites(boolean)} does when it waits, but waits at most
-     * {@link #CLOSING_WRITE_WAIT_NANOS} for a write in progress on another thread: past that the
-     * packets are left to that thread, and the caller's closing of the transport ends its
-     * write. The wait ignores interruption, restoring the interrupt status before it returns.
+     * transport, waiting at most {@link #CLOSING_WRITE_WAIT_NANOS} for them: past that the
+     * caller's closing of the transport ends the write still in progress. Over a transport that
+     * may block, the packets are left to the writer thread and the caller only waits for it to
+     * write them, so a stalled write never blocks the caller; the caller writes them itself, as
+     * {@link #flushWrites(boolean)} does when it waits for a concurrent flusher for that long,
+     * only over a transport that sends without blocking, or when it is the writer thread or no
+     * writer thread runs. The wait ignores interruption, restoring the interrupt status before it
+     * returns.
      */
     private void flushWrites() {
-        flushWrites(CLOSING_WRITE_WAIT_NANOS);
+        var writer = writerThread;
+        if (inlineWrites || writer == null || writer == Thread.currentThread() || !writer.isAlive()) {
+            flushWrites(CLOSING_WRITE_WAIT_NANOS);
+            return;
+        }
+        var deadline = System.nanoTime() + CLOSING_WRITE_WAIT_NANOS;
+        var interrupted = false;
+        lock.lock();
+        try {
+            // The writer signals changed after each flush once the socket terminated, which every
+            // caller did before flushing; any other holder of writeLock is waited for until the
+            // deadline
+            while (!pendingWrites.isEmpty() || writeLock.isLocked()) {
+                var remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    break;
+                }
+                writerWake.signal();
+                try {
+                    changed.awaitNanos(remainingNanos);
+                } catch (InterruptedException _) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            lock.unlock();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**

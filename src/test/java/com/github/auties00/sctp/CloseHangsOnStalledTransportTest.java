@@ -129,4 +129,34 @@ class CloseHangsOnStalledTransportTest {
             assertTrue(!hung, "close() was still blocked 10 s after it was called, behind the stalled write");
         }
     }
+
+    @Test
+    @DisplayName("close() returns when its own ABORT write stalls while the writer thread is idle")
+    void closeOnStalledAbortWrite() throws Exception {
+        var pipe = PipeEnd.pair();
+        var connecting = new SctpSocket[1];
+        var peer = Thread.ofVirtual().start(() -> {
+            try {
+                connecting[0] = builder(pipe[1], "Z").connect(TIMEOUT);
+            } catch (Exception exception) {
+                throw new AssertionError(exception);
+            }
+        });
+        var stalled = builder(pipe[0], "A").connect(TIMEOUT);
+        peer.join();
+        try (var other = connecting[0]) {
+            // let the handshake's last packets go out, so nothing is being written when the transport stalls
+            Thread.sleep(500);
+            pipe[0].stalled = true;
+            var closer = Thread.ofVirtual().start(stalled::close);
+            closer.join(Duration.ofSeconds(10));
+            var hung = closer.isAlive();
+            var reachedWrite = pipe[0].writeStalled.get();
+            // unblock the test's threads whatever happened
+            pipe[0].close();
+            closer.join();
+            assertTrue(reachedWrite, "the ABORT never reached the transport");
+            assertTrue(!hung, "close() was still blocked 10 s after it was called, in the stalled ABORT write");
+        }
+    }
 }
