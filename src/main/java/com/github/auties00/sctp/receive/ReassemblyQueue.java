@@ -549,12 +549,14 @@ public final class ReassemblyQueue {
     }
 
     /**
-     * The remaining bytes until the queue has reached the watermark limit.
+     * The remaining bytes until the queue has reached the watermark limit, zero once the queue
+     * holds the watermark or more (it can pass it by the chunk that crosses it, or by a chunk
+     * that advances the cumulative TSN). The value is advertised as the SACK's unsigned a_rwnd.
      *
-     * @return the number of bytes remaining until the watermark
+     * @return the number of bytes remaining until the watermark, never negative
      */
     public int remainingBytes() {
-        return watermarkBytes - queuedBytes;
+        return Math.max(0, watermarkBytes - queuedBytes);
     }
 
     /**

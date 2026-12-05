@@ -603,7 +603,8 @@ class ReassemblyQueueTest {
         }
         assertTrue((long) fragments * heapPerFragment <= size + size / 4,
                 fragments + " one-byte fragments fill a queue of " + size + " bytes");
-        assertTrue(q.remainingBytes() < 0);
+        assertTrue(q.isAboveWatermark());
+        assertEquals(0, q.remainingBytes());
         assertEquals(0, q.messagesReadyCount());
     }
 
