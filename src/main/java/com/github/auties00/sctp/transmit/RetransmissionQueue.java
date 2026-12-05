@@ -58,8 +58,6 @@ public final class RetransmissionQueue {
     private static final System.Logger LOGGER =
             System.getLogger(RetransmissionQueue.class.getName());
 
-    private static final Duration MAX_EXPIRY = Duration.ofSeconds(3600);
-
     private final int mtu;
 
     private final int cwndMtusMin;
@@ -625,7 +623,7 @@ public final class RetransmissionQueue {
             maxBytes -= chunkSize;
 
             var maxRetransmissions = chunkMaxRetransmissions(chunk);
-            var expiresAt = chunkExpiresAt(now, chunk);
+            var expiresAt = chunkExpiresAt(chunk);
             var tsn = outstandingData.insert(
                     chunk.messageId(),
                     chunk.data(),
@@ -669,8 +667,8 @@ public final class RetransmissionQueue {
         return partialReliability ? chunk.maxRetransmissions() : 0xFFFF; // u16 max
     }
 
-    private SocketTime chunkExpiresAt(SocketTime now, DataToSend chunk) {
-        return partialReliability ? chunk.expiresAt() : now.plus(MAX_EXPIRY);
+    private SocketTime chunkExpiresAt(DataToSend chunk) {
+        return partialReliability ? chunk.expiresAt() : SocketTime.infiniteFuture();
     }
 
     // Returns the number of packet bytes (payload, DATA headers and padding) of the provided

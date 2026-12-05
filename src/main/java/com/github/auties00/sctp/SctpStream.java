@@ -194,8 +194,8 @@ public interface SctpStream {
         /**
          * Limits how many times each fragment of the message may be retransmitted: when the
          * limit is exceeded the message is abandoned and the peer told to skip it (RFC 3758
-         * partial reliability, which the peer must support). Without a limit retransmissions are
-         * unlimited.
+         * partial reliability, which the peer must support). Without a limit, or with a limit of
+         * {@code 65535}, retransmissions are unlimited.
          *
          * @param maxRetransmissions the retransmission limit, an unsigned 16-bit value
          * @return this request, for chaining

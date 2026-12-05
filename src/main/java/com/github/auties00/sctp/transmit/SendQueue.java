@@ -55,8 +55,6 @@ import java.util.List;
  * resets (RFC 6525).
  */
 public final class SendQueue {
-    private static final Duration DEFAULT_EXPIRY = Duration.ofSeconds(3600);
-
     private boolean enableMessageInterleaving;
     private final int defaultPriority;
     private final int defaultLowBufferedAmountLowThreshold;
@@ -428,6 +426,12 @@ public final class SendQueue {
                 () -> events.add(new SocketEvent.BufferedAmountLow(streamId)));
     }
 
+    // A message without a lifetime is reliable: it never expires, however long it waits
+    private static SocketTime expiresAt(SocketTime now, SendOptions sendOptions) {
+        var lifetime = sendOptions.lifetime();
+        return lifetime.isPresent() ? now.plus(lifetime.get()).plus(Duration.ofMillis(1)) : SocketTime.infiniteFuture();
+    }
+
     /**
      * Adds a message to be sent.
      *
@@ -439,8 +443,7 @@ public final class SendQueue {
         var attributes = new MessageAttributes(
                 sendOptions.unordered(),
                 sendOptions.maxRetransmissions().orElse(0xFFFF),
-                now.plus(sendOptions.lifetime().orElse(DEFAULT_EXPIRY))
-                        .plus(Duration.ofMillis(1)),
+                expiresAt(now, sendOptions),
                 sendOptions.lifecycleId().orElse(null));
         var streamId = message.streamId();
         var stream = streams.computeIfAbsent(streamId, id -> makeStream(
@@ -485,8 +488,7 @@ public final class SendQueue {
         var attributes = new MessageAttributes(
                 sendOptions.unordered(),
                 sendOptions.maxRetransmissions().orElse(0xFFFF),
-                now.plus(sendOptions.lifetime().orElse(DEFAULT_EXPIRY))
-                        .plus(Duration.ofMillis(1)),
+                expiresAt(now, sendOptions),
                 sendOptions.lifecycleId().orElse(null));
         var stream = streams.computeIfAbsent(streamId, id -> makeStream(
                 id,

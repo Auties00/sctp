@@ -40,7 +40,7 @@ import java.util.OptionalInt;
  *                           value). This is only available if the peer supports the Partial
  *                           Reliability Extension
  *                           (<a href="https://datatracker.ietf.org/doc/html/rfc3758">RFC 3758</a>);
- *                           empty means unlimited retransmissions
+ *                           empty, like {@code 65535}, means unlimited retransmissions
  * @param lifecycleId        if set, will generate lifecycle events for this message, see e.g.
  *                           {@link SocketEvent.Lifecycle.FullySent}. This value is decided
  *                           by the client and the library will provide it to all lifecycle events

@@ -965,7 +965,8 @@ final class OutstandingData {
             var newNackCount = Math.min(nackCount + 1, 0xFF); // u8 saturating add
 
             if (retransmitNow || newNackCount >= NUMBER_OF_NACKS_FOR_RETRANSMISSION) {
-                if (numRetransmissions < maxRetransmissions) {
+                // 0xFFFF is the unlimited sentinel, not a limit: a reliable chunk is never abandoned
+                if (maxRetransmissions == 0xFFFF || numRetransmissions < maxRetransmissions) {
                     state = new ItemState.QueuedForRetransmission(timeSent);
                     return NackAction.RETRANSMIT;
                 }
