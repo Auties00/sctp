@@ -1557,9 +1557,9 @@ public final class SctpSocket implements AutoCloseable {
      * RE-CONFIG requests as fit in a packet, one blocked thread waits for all of them, and a
      * denial fails only the streams of the denied request.
      *
-     * <p>A reset the peer keeps answering "In progress" after it acknowledged every message sent
-     * before the request is failed, since RFC 6525 allows that answer only while such messages are
-     * missing; so the call returns once the peer answers, however it answers.
+     * <p>A reset the peer answers "In progress" is sent again on the reconfiguration timer until
+     * the peer answers otherwise, as RFC 6525 requires, so the call blocks for as long as the peer
+     * defers the reset.
      *
      * @param streams the streams to reset; an empty collection returns at once
      * @return the streams whose reset the peer denied or failed, in the order given; empty when

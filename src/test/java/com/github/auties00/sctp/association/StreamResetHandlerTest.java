@@ -1097,15 +1097,21 @@ class StreamResetHandlerTest {
     }
 
     @Test
-    void resetFailsWhenThePeerKeepsAnsweringInProgressWithNothingToWaitFor() throws Exception {
+    void resetKeepsRetryingInProgressAfterThePeerAcknowledgedTheData() throws Exception {
         var t = createTestObjects(new TransmissionSequenceNumber(0), new TransmissionSequenceNumber(10));
 
-        // Nothing was ever sent, so the peer has every DATA chunk the request covers
+        // Nothing was ever sent, so the peer has every DATA chunk the request covers; it may
+        // still defer the reset and perform it later, so the request is retried, never failed
         t.handler().resetStreams(SocketTime.zero(), List.of(new StreamId(1)));
         var req = expectSentResetRequest(t.events(), t.association().options);
 
-        var outcomes = answerInProgress(t, req.requestSeqNbr(), 50);
-        assertEquals(List.of(new SocketEvent.StreamsResetFailed(List.of(new StreamId(1)))), outcomes);
+        assertEquals(List.of(), answerInProgress(t, req.requestSeqNbr(), 50));
+        assertInstanceOf(ResetRequest.Inflight.class, t.association().tcb().currentResetRequest());
+
+        t.handler().handleReconfig(SocketTime.zero(), new ReConfigChunk(List.of(new ReconfigurationResponseParameter(
+                req.requestSeqNbr(), ReconfigurationResponseParameter.Result.SUCCESS_PERFORMED, Optional.empty()))));
+        assertEquals(List.of(new SocketEvent.StreamsResetPerformed(List.of(new StreamId(1)))),
+                drainResetOutcomes(t.events()));
         assertEquals(new ResetRequest.None(), t.association().tcb().currentResetRequest());
 
         // The next reset gets a request of its own, with the next sequence number

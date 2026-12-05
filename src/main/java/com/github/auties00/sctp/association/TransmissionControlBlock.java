@@ -77,12 +77,6 @@ final class TransmissionControlBlock {
     private ResetRequest currentResetRequest;
 
     /**
-     * The "In progress" answers to the current reset request that arrived once the peer had
-     * acknowledged every DATA chunk the request covers, so that it had nothing left to wait for.
-     */
-    private int unwarrantedInProgressAnswers;
-
-    /**
      * For incoming requests: last processed request sequence number, as raw u32 bits.
      */
     private int lastProcessedReqSeqNbr;
@@ -276,9 +270,6 @@ final class TransmissionControlBlock {
      * @param currentResetRequest the new reset request state
      */
     void setCurrentResetRequest(ResetRequest currentResetRequest) {
-        if (currentResetRequest instanceof ResetRequest.None) {
-            unwarrantedInProgressAnswers = 0;
-        }
         this.currentResetRequest = currentResetRequest;
     }
 
@@ -352,16 +343,6 @@ final class TransmissionControlBlock {
      */
     void setLastProcessedReqResult(ReconfigurationResponseParameter.Result lastProcessedReqResult) {
         this.lastProcessedReqResult = lastProcessedReqResult;
-    }
-
-    /**
-     * Counts an "In progress" answer to the current reset request that the peer sent although it
-     * had acknowledged every DATA chunk the request covers.
-     *
-     * @return the answers of this kind the current request received, this one included
-     */
-    int countUnwarrantedInProgressAnswer() {
-        return ++unwarrantedInProgressAnswers;
     }
 
     /**
@@ -443,7 +424,6 @@ final class TransmissionControlBlock {
     void startSsnResetRequest(SocketTime now, List<StreamId> streams, SctpPacket.Builder builder) {
         assert !streams.isEmpty();
         assert streams.size() <= maxStreamsPerResetRequest(builder.bytesRemaining());
-        unwarrantedInProgressAnswers = 0;
         retransmissionQueue.beginResetStreams();
         currentResetRequest = new ResetRequest.Prepared(new PreparedResetRequest(
                 retransmissionQueue.lastAssignedTsn(),
