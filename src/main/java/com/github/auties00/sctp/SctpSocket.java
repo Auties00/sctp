@@ -56,6 +56,7 @@ import java.util.Optional;
 import java.util.SequencedCollection;
 import java.util.Set;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -154,6 +155,15 @@ public final class SctpSocket implements AutoCloseable {
      */
     private static final BooleanSupplier NEVER_CANCELLED = () -> false;
 
+    /**
+     * How long, in nanoseconds, {@link #close()}, {@link #shutdown(Duration)} and
+     * {@link #suspend(Duration)} wait for the queued packets to be written before closing the
+     * transport under a write still in progress: a write stalled on a transport the peer stopped
+     * reading ends only when the transport closes, so waiting for it without bound would hang the
+     * socket's teardown.
+     */
+    private static final long CLOSING_WRITE_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
+
     private final Socket engine;
     private final Transport transport;
     private final Hooks hooks;
@@ -249,6 +259,17 @@ public final class SctpSocket implements AutoCloseable {
      * {@link #lock} held, read without it by the threads that push packets in.
      */
     private volatile Thread deliveringThread;
+
+    /**
+     * The socket's own reader, timer and writer threads, or {@code null} before they are created
+     * (the reader stays {@code null} for a transport that pushes its packets in); written once,
+     * before the threads start, and compared only against the current thread, so a stale
+     * {@code null} seen by any other thread can never match it; a closing flush that sees no
+     * live writer writes the packets itself.
+     */
+    private Thread readerThread;
+    private Thread timerThread;
+    private Thread writerThread;
 
     /**
      * Whether {@link #messageHandler} was told the association ended; guarded by {@link #lock}.
@@ -1536,9 +1557,9 @@ public final class SctpSocket implements AutoCloseable {
      * RE-CONFIG requests as fit in a packet, one blocked thread waits for all of them, and a
      * denial fails only the streams of the denied request.
      *
-     * <p>A reset the peer keeps answering "In progress" after it acknowledged every message sent
-     * before the request is failed, since RFC 6525 allows that answer only while such messages are
-     * missing; so the call returns once the peer answers, however it answers.
+     * <p>A reset the peer answers "In progress" is sent again on the reconfiguration timer until
+     * the peer answers otherwise, as RFC 6525 requires, so the call blocks for as long as the peer
+     * defers the reset.
      *
      * @param streams the streams to reset; an empty collection returns at once
      * @return the streams whose reset the peer denied or failed, in the order given; empty when
@@ -1847,7 +1868,9 @@ public final class SctpSocket implements AutoCloseable {
      * Closes the socket abortively: an ABORT is sent if an association exists, the transport is
      * closed and the internal threads stop. Concurrently blocked calls observe the closure as an
      * {@link AssociationAbortedException}. Idempotent, and a no-op after a successful
-     * {@link #suspend(Duration)}; never throws.
+     * {@link #suspend(Duration)}; never throws. A stalled transport write delays the close by at
+     * most a second, after which the transport is closed under it and the ABORT may not be
+     * written.
      */
     @Override
     public void close() {
@@ -2794,6 +2817,9 @@ public final class SctpSocket implements AutoCloseable {
         var reader = transport.pushes() ? null : newThread("sctp-reader", this::readLoop);
         var timer = newThread("sctp-timer", this::timerLoop);
         var writer = newThread("sctp-writer", this::writeLoop);
+        readerThread = reader;
+        timerThread = timer;
+        writerThread = writer;
         if (reader != null) {
             reader.start();
         }
@@ -2940,6 +2966,7 @@ public final class SctpSocket implements AutoCloseable {
                             LOGGER.log(System.Logger.Level.WARNING,
                                     "an SCTP message handler failed", throwable);
                         } finally {
+                            clearHandlerInterrupt();
                             lock.lock();
                         }
                         continue;
@@ -2956,6 +2983,7 @@ public final class SctpSocket implements AutoCloseable {
                         LOGGER.log(System.Logger.Level.WARNING,
                                 "an SCTP message handler failed", throwable);
                     } finally {
+                        clearHandlerInterrupt();
                         lock.lock();
                     }
                 }
@@ -3001,15 +3029,21 @@ public final class SctpSocket implements AutoCloseable {
             ByteBuffer input;
             lock.lock();
             try {
+                if (terminated) {
+                    // A closing flush waits for this thread to have written the queued packets
+                    changed.signalAll();
+                }
                 while (pendingWrites.isEmpty() && deferredInput.isEmpty()) {
                     if (terminated || deathKind != null) {
                         return;
                     }
-                    writerWake.await();
+                    try {
+                        writerWake.await();
+                    } catch (InterruptedException _) {
+                        // Nothing interrupts this thread to stop it: the loop ends on termination
+                    }
                 }
                 input = deferredInput.pollFirst();
-            } catch (InterruptedException _) {
-                return; // Asked to stop
             } finally {
                 lock.unlock();
             }
@@ -3040,6 +3074,8 @@ public final class SctpSocket implements AutoCloseable {
                         } else {
                             timerWake.awaitNanos(deadline - nowNanos);
                         }
+                    } catch (InterruptedException _) {
+                        // Nothing interrupts this thread to stop it: the loop ends on termination
                     } finally {
                         timerSleepsUntil = Long.MIN_VALUE;
                     }
@@ -3059,8 +3095,6 @@ public final class SctpSocket implements AutoCloseable {
                     }
                 }
             }
-        } catch (InterruptedException _) {
-            // Asked to stop
         } finally {
             lock.unlock();
         }
@@ -3249,11 +3283,47 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
-     * Writes the queued packets to the transport in FIFO order and waits for them, as
-     * {@link #flushWrites(boolean)} does when it waits.
+     * Writes the queued packets to the transport in FIFO order before the caller closes the
+     * transport, waiting at most {@link #CLOSING_WRITE_WAIT_NANOS} for them: past that the
+     * caller's closing of the transport ends the write still in progress. Over a transport that
+     * may block, the packets are left to the writer thread and the caller only waits for it to
+     * write them, so a stalled write never blocks the caller; the caller writes them itself, as
+     * {@link #flushWrites(boolean)} does when it waits for a concurrent flusher for that long,
+     * only over a transport that sends without blocking, or when it is the writer thread or no
+     * writer thread runs. The wait ignores interruption, restoring the interrupt status before it
+     * returns.
      */
     private void flushWrites() {
-        flushWrites(true);
+        var writer = writerThread;
+        if (inlineWrites || writer == null || writer == Thread.currentThread() || !writer.isAlive()) {
+            flushWrites(CLOSING_WRITE_WAIT_NANOS);
+            return;
+        }
+        var deadline = System.nanoTime() + CLOSING_WRITE_WAIT_NANOS;
+        var interrupted = false;
+        lock.lock();
+        try {
+            // The writer signals changed after each flush once the socket terminated, which every
+            // caller did before flushing; any other holder of writeLock is waited for until the
+            // deadline
+            while (!pendingWrites.isEmpty() || writeLock.isLocked()) {
+                var remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    break;
+                }
+                writerWake.signal();
+                try {
+                    changed.awaitNanos(remainingNanos);
+                } catch (InterruptedException _) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            lock.unlock();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**
@@ -3268,17 +3338,28 @@ public final class SctpSocket implements AutoCloseable {
      * unchecked exception, kills the association.
      *
      * @param wait whether to wait for a concurrent flusher instead of leaving the packets to it,
-     *             as the callers that close the transport next must
+     *             as the writer thread does
      */
     private void flushWrites(boolean wait) {
+        flushWrites(wait ? Long.MAX_VALUE : 0);
+    }
+
+    /**
+     * Writes the queued packets as {@link #flushWrites(boolean)} does, waiting for a concurrent
+     * flusher for at most {@code waitNanos} before leaving the packets to it.
+     *
+     * @param waitNanos how long to wait for a concurrent flusher: {@code 0} not at all,
+     *                  {@link Long#MAX_VALUE} without bound
+     */
+    private void flushWrites(long waitNanos) {
         if (writeLock.isHeldByCurrentThread()) {
             return;
         }
         var failed = false;
         while (true) {
-            if (wait) {
+            if (waitNanos == Long.MAX_VALUE) {
                 writeLock.lock();
-            } else if (!writeLock.tryLock()) {
+            } else if (!lockWritesWithin(waitNanos)) {
                 return;
             }
             try {
@@ -3310,9 +3391,36 @@ public final class SctpSocket implements AutoCloseable {
             } finally {
                 lock.unlock();
             }
-            wait = false;
+            waitNanos = 0;
         }
         deliverReady();
+    }
+
+    /**
+     * Takes {@link #writeLock}, waiting at most {@code waitNanos} for its holder; an interrupt
+     * does not shorten the wait, and the interrupt status is restored before returning.
+     *
+     * @return whether the lock was taken
+     */
+    private boolean lockWritesWithin(long waitNanos) {
+        if (waitNanos <= 0) {
+            return writeLock.tryLock();
+        }
+        var deadline = System.nanoTime() + waitNanos;
+        var interrupted = false;
+        try {
+            while (true) {
+                try {
+                    return writeLock.tryLock(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException _) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**
@@ -3485,11 +3593,12 @@ public final class SctpSocket implements AutoCloseable {
 
     /**
      * Runs the user callbacks collected during a dispatch. Must be called without holding the
-     * lock; callback failures are logged, never propagated.
+     * lock; callback failures are logged, never propagated, and an interrupt status a callback
+     * leaves on one of the socket's own threads is cleared.
      *
      * @param callbacks the callbacks to run
      */
-    private static void runCallbacks(List<Runnable> callbacks) {
+    private void runCallbacks(List<Runnable> callbacks) {
         // By index: most dispatches collect no callback, and an iterator over none is still an object
         for (int index = 0, count = callbacks.size(); index < count; index++) {
             var callback = callbacks.get(index);
@@ -3498,7 +3607,23 @@ public final class SctpSocket implements AutoCloseable {
             } catch (Throwable throwable) {
                 LOGGER.log(System.Logger.Level.WARNING,
                         "an SCTP socket handler failed", throwable);
+            } finally {
+                clearHandlerInterrupt();
             }
+        }
+    }
+
+    /**
+     * Clears the interrupt status a user handler left set, when the calling thread is one of the
+     * socket's own threads. A handler that restores the flag after catching an
+     * {@link InterruptedException} would otherwise make the thread's next transport read or write
+     * close a channel-backed datagram socket, or its next wait throw; on a caller's thread the
+     * flag is the caller's and stays.
+     */
+    private void clearHandlerInterrupt() {
+        var current = Thread.currentThread();
+        if (current == readerThread || current == timerThread || current == writerThread) {
+            Thread.interrupted();
         }
     }
 
