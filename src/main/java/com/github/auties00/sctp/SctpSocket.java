@@ -251,6 +251,16 @@ public final class SctpSocket implements AutoCloseable {
     private volatile Thread deliveringThread;
 
     /**
+     * The socket's own reader, timer and writer threads, or {@code null} before they are created
+     * (the reader stays {@code null} for a transport that pushes its packets in); written once,
+     * before the threads start, and compared only against the current thread, so a stale
+     * {@code null} seen by any other thread can never match it.
+     */
+    private Thread readerThread;
+    private Thread timerThread;
+    private Thread writerThread;
+
+    /**
      * Whether {@link #messageHandler} was told the association ended; guarded by {@link #lock}.
      */
     private boolean endDelivered;
@@ -2794,6 +2804,9 @@ public final class SctpSocket implements AutoCloseable {
         var reader = transport.pushes() ? null : newThread("sctp-reader", this::readLoop);
         var timer = newThread("sctp-timer", this::timerLoop);
         var writer = newThread("sctp-writer", this::writeLoop);
+        readerThread = reader;
+        timerThread = timer;
+        writerThread = writer;
         if (reader != null) {
             reader.start();
         }
@@ -2940,6 +2953,7 @@ public final class SctpSocket implements AutoCloseable {
                             LOGGER.log(System.Logger.Level.WARNING,
                                     "an SCTP message handler failed", throwable);
                         } finally {
+                            clearHandlerInterrupt();
                             lock.lock();
                         }
                         continue;
@@ -2956,6 +2970,7 @@ public final class SctpSocket implements AutoCloseable {
                         LOGGER.log(System.Logger.Level.WARNING,
                                 "an SCTP message handler failed", throwable);
                     } finally {
+                        clearHandlerInterrupt();
                         lock.lock();
                     }
                 }
@@ -3005,11 +3020,13 @@ public final class SctpSocket implements AutoCloseable {
                     if (terminated || deathKind != null) {
                         return;
                     }
-                    writerWake.await();
+                    try {
+                        writerWake.await();
+                    } catch (InterruptedException _) {
+                        // Nothing interrupts this thread to stop it: the loop ends on termination
+                    }
                 }
                 input = deferredInput.pollFirst();
-            } catch (InterruptedException _) {
-                return; // Asked to stop
             } finally {
                 lock.unlock();
             }
@@ -3040,6 +3057,8 @@ public final class SctpSocket implements AutoCloseable {
                         } else {
                             timerWake.awaitNanos(deadline - nowNanos);
                         }
+                    } catch (InterruptedException _) {
+                        // Nothing interrupts this thread to stop it: the loop ends on termination
                     } finally {
                         timerSleepsUntil = Long.MIN_VALUE;
                     }
@@ -3059,8 +3078,6 @@ public final class SctpSocket implements AutoCloseable {
                     }
                 }
             }
-        } catch (InterruptedException _) {
-            // Asked to stop
         } finally {
             lock.unlock();
         }
@@ -3485,11 +3502,12 @@ public final class SctpSocket implements AutoCloseable {
 
     /**
      * Runs the user callbacks collected during a dispatch. Must be called without holding the
-     * lock; callback failures are logged, never propagated.
+     * lock; callback failures are logged, never propagated, and an interrupt status a callback
+     * leaves on one of the socket's own threads is cleared.
      *
      * @param callbacks the callbacks to run
      */
-    private static void runCallbacks(List<Runnable> callbacks) {
+    private void runCallbacks(List<Runnable> callbacks) {
         // By index: most dispatches collect no callback, and an iterator over none is still an object
         for (int index = 0, count = callbacks.size(); index < count; index++) {
             var callback = callbacks.get(index);
@@ -3498,7 +3516,23 @@ public final class SctpSocket implements AutoCloseable {
             } catch (Throwable throwable) {
                 LOGGER.log(System.Logger.Level.WARNING,
                         "an SCTP socket handler failed", throwable);
+            } finally {
+                clearHandlerInterrupt();
             }
+        }
+    }
+
+    /**
+     * Clears the interrupt status a user handler left set, when the calling thread is one of the
+     * socket's own threads. A handler that restores the flag after catching an
+     * {@link InterruptedException} would otherwise make the thread's next transport read or write
+     * close a channel-backed datagram socket, or its next wait throw; on a caller's thread the
+     * flag is the caller's and stays.
+     */
+    private void clearHandlerInterrupt() {
+        var current = Thread.currentThread();
+        if (current == readerThread || current == timerThread || current == writerThread) {
+            Thread.interrupted();
         }
     }
 
