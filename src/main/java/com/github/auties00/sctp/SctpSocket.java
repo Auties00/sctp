@@ -56,6 +56,7 @@ import java.util.Optional;
 import java.util.SequencedCollection;
 import java.util.Set;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -153,6 +154,15 @@ public final class SctpSocket implements AutoCloseable {
      * buffer's draining ends.
      */
     private static final BooleanSupplier NEVER_CANCELLED = () -> false;
+
+    /**
+     * How long, in nanoseconds, {@link #close()}, {@link #shutdown(Duration)} and
+     * {@link #suspend(Duration)} wait for a transport write in progress on another thread before
+     * closing the transport under it: a write stalled on a transport the peer stopped reading
+     * ends only when the transport closes, so waiting for it without bound would hang the
+     * socket's teardown.
+     */
+    private static final long CLOSING_WRITE_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     private final Socket engine;
     private final Transport transport;
@@ -1857,7 +1867,9 @@ public final class SctpSocket implements AutoCloseable {
      * Closes the socket abortively: an ABORT is sent if an association exists, the transport is
      * closed and the internal threads stop. Concurrently blocked calls observe the closure as an
      * {@link AssociationAbortedException}. Idempotent, and a no-op after a successful
-     * {@link #suspend(Duration)}; never throws.
+     * {@link #suspend(Duration)}; never throws. A transport write stalled on another thread
+     * delays the close by at most a second, after which the transport is closed under it and
+     * the ABORT may not be written.
      */
     @Override
     public void close() {
@@ -3266,11 +3278,14 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
-     * Writes the queued packets to the transport in FIFO order and waits for them, as
-     * {@link #flushWrites(boolean)} does when it waits.
+     * Writes the queued packets to the transport in FIFO order before the caller closes the
+     * transport, as {@link #flushWrites(boolean)} does when it waits, but waits at most
+     * {@link #CLOSING_WRITE_WAIT_NANOS} for a write in progress on another thread: past that the
+     * packets are left to that thread, and the caller's closing of the transport ends its
+     * write. The wait ignores interruption, restoring the interrupt status before it returns.
      */
     private void flushWrites() {
-        flushWrites(true);
+        flushWrites(CLOSING_WRITE_WAIT_NANOS);
     }
 
     /**
@@ -3285,17 +3300,28 @@ public final class SctpSocket implements AutoCloseable {
      * unchecked exception, kills the association.
      *
      * @param wait whether to wait for a concurrent flusher instead of leaving the packets to it,
-     *             as the callers that close the transport next must
+     *             as the writer thread does
      */
     private void flushWrites(boolean wait) {
+        flushWrites(wait ? Long.MAX_VALUE : 0);
+    }
+
+    /**
+     * Writes the queued packets as {@link #flushWrites(boolean)} does, waiting for a concurrent
+     * flusher for at most {@code waitNanos} before leaving the packets to it.
+     *
+     * @param waitNanos how long to wait for a concurrent flusher: {@code 0} not at all,
+     *                  {@link Long#MAX_VALUE} without bound
+     */
+    private void flushWrites(long waitNanos) {
         if (writeLock.isHeldByCurrentThread()) {
             return;
         }
         var failed = false;
         while (true) {
-            if (wait) {
+            if (waitNanos == Long.MAX_VALUE) {
                 writeLock.lock();
-            } else if (!writeLock.tryLock()) {
+            } else if (!lockWritesWithin(waitNanos)) {
                 return;
             }
             try {
@@ -3327,9 +3353,36 @@ public final class SctpSocket implements AutoCloseable {
             } finally {
                 lock.unlock();
             }
-            wait = false;
+            waitNanos = 0;
         }
         deliverReady();
+    }
+
+    /**
+     * Takes {@link #writeLock}, waiting at most {@code waitNanos} for its holder; an interrupt
+     * does not shorten the wait, and the interrupt status is restored before returning.
+     *
+     * @return whether the lock was taken
+     */
+    private boolean lockWritesWithin(long waitNanos) {
+        if (waitNanos <= 0) {
+            return writeLock.tryLock();
+        }
+        var deadline = System.nanoTime() + waitNanos;
+        var interrupted = false;
+        try {
+            while (true) {
+                try {
+                    return writeLock.tryLock(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException _) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**
