@@ -616,14 +616,63 @@ class OutstandingDataTest {
         assertEquals(List.of(new TransmissionSequenceNumber(10)), chunks.stream().map(SentChunk::tsn).toList());
         assertTrue(buf.drainChunksToRetransmit(now(), 1000).isEmpty());
 
+        // SACKs that only newly ack chunks sent before the retransmission don't count as miss
+        // indications, see `sacksPredatingRetransmissionAreNotMissIndications`. So send more data
+        // after the retransmission (TSN 21..23).
+        for (var i = 21; i <= 23; i++) {
+            insertLimitedRtx(buf, seq.ordered(bytes("a"), ""), /* maxRetransmissions */ 1);
+        }
+
         // And obviously lost, as it will get NACKed and abandoned.
-        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 8)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 12)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
-        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 9)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 13)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
-        ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 10)), false);
+        ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 14)), false);
         assertTrue(ack.hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
+    }
+
+    @Test
+    void sacksPredatingRetransmissionAreNotMissIndications() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, new TransmissionSequenceNumber(9));
+        var seq = new DataSequencer(new StreamId(1));
+
+        // TSN 10..30 are sent in a burst, and TSN 10 is lost.
+        for (var i = 10; i <= 30; i++) {
+            insert(buf, seq.ordered(bytes("a"), "BE"));
+        }
+
+        // The SACKs for TSN 11, 12 and 13 result in TSN 10 being fast retransmitted.
+        var cumulativeTsnAck = new TransmissionSequenceNumber(9);
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
+        assertTrue(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 4)), false).hasPacketLoss);
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                buf.drainChunksToFastRetransmit(now(), 1000).stream().map(SentChunk::tsn).toList());
+        assertFalse(buf.hasDataToBeRetransmitted());
+
+        // The receiver will continue to receive TSN 14..30, which were all sent before the
+        // retransmission of TSN 10 could have reached it. The SACKs for those still report TSN 10
+        // as missing, but they can't be used as evidence that the retransmission was lost.
+        for (var end = 5; end <= 21; end++) {
+            var ack = buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, end)), true);
+            assertFalse(ack.hasPacketLoss, "gap ack block end=" + end);
+            assertFalse(buf.hasDataToBeRetransmitted(), "gap ack block end=" + end);
+        }
+
+        // New data (TSN 31..33) is sent after the retransmission. SACKs for these are valid miss
+        // indications for the retransmitted TSN 10.
+        for (var i = 31; i <= 33; i++) {
+            insert(buf, seq.ordered(bytes("a"), "BE"));
+        }
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 22)), true).hasPacketLoss);
+        assertFalse(buf.hasDataToBeRetransmitted());
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 23)), true).hasPacketLoss);
+        assertFalse(buf.hasDataToBeRetransmitted());
+        assertTrue(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 24)), true).hasPacketLoss);
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                buf.drainChunksToRetransmit(now(), 1000).stream().map(SentChunk::tsn).toList());
     }
 
     @Test

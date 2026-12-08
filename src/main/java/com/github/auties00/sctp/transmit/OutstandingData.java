@@ -191,7 +191,17 @@ final class OutstandingData {
             // Nacking a chunk may append a placeholder item, which the following blocks may reach
             var last = Math.min(Math.min(base + block.start() - 1, maxOffsetToNack), outstandingData.size());
             for (var offset = first; offset <= last; offset++) {
-                ackInfo.hasPacketLoss |= nackChunk(now, (int) offset - 1, null, false, !isInFastRecovery);
+                // From <https://datatracker.ietf.org/doc/html/rfc9260#section-7.2.4-5.5.1>:
+                //
+                //   Mark the DATA chunk(s) as being fast retransmitted and thus ineligible for a
+                //   subsequent Fast Retransmit.
+                //
+                // A chunk that has been retransmitted may be reported as missing by SACKs that the
+                // peer generated before the retransmission reached it. Those are not miss
+                // indications for the retransmitted chunk.
+                if (outstandingData.get((int) offset - 1).isMissIndication(ackInfo.highestTsnAcked)) {
+                    ackInfo.hasPacketLoss |= nackChunk(now, (int) offset - 1, null, false, !isInFastRecovery);
+                }
             }
             prevBlockLastAcked = base + block.end();
         }
@@ -337,7 +347,7 @@ final class OutstandingData {
                 // T3-rtx expired.
                 break;
             }
-            item.markAsRetransmitted(now);
+            item.markAsRetransmitted(now, nextTsn());
             result.add(new SentChunk(tsn, item.data));
             tsns.remove(tsn);
             maxSize -= size;
@@ -882,6 +892,9 @@ final class OutstandingData {
         // Mutable state:
         ItemState state;
         int numRetransmissions; // u16
+        // The minimum TSN a SACK must newly acknowledge to count as a miss indication after this
+        // chunk has been retransmitted; null until it is.
+        TransmissionSequenceNumber retransmissionBoundaryTsn;
 
         Item(OutgoingMessageId messageId, int maxRetransmissions, SocketTime expiresAt,
              LifecycleId lifecycleId, DataFragment data, ItemState state, int numRetransmissions) {
@@ -1019,13 +1032,36 @@ final class OutstandingData {
         }
 
         /**
-         * Marks this chunk as retransmitted at {@code now}.
+         * Marks this chunk as retransmitted at {@code now}: it becomes outstanding again, with its
+         * NACK count cleared.
          *
-         * @param now the current time
+         * @param now     the current time
+         * @param nextTsn the TSN that will be assigned to the next chunk sent after this
+         *                retransmission
          */
-        void markAsRetransmitted(SocketTime now) {
+        void markAsRetransmitted(SocketTime now, TransmissionSequenceNumber nextTsn) {
             state = new ItemState.InFlight(now);
             numRetransmissions = Math.min(numRetransmissions + 1, 0xFFFF); // u16 saturating add
+            retransmissionBoundaryTsn = nextTsn;
+        }
+
+        /**
+         * Indicates if a SACK whose highest newly acknowledged TSN is
+         * {@code highestTsnNewlyAcked} is a valid miss indication for this chunk.
+         *
+         * <p>A SACK can only be used as evidence that a retransmitted chunk was lost if the peer
+         * generated it after the retransmission could have been received, which is when it newly
+         * acknowledges a chunk that was sent after the retransmission. This is only applied to
+         * retransmitted chunks, as the HTNA algorithm already guarantees it for the original
+         * transmission, except when in fast recovery and the cumulative TSN ack advances, where
+         * all missing chunks are to be counted (RFC 9260 section 7.2.4).
+         *
+         * @param highestTsnNewlyAcked the highest TSN newly acknowledged by the SACK
+         * @return true if the SACK counts as a miss indication for this chunk
+         */
+        boolean isMissIndication(TransmissionSequenceNumber highestTsnNewlyAcked) {
+            return !hasBeenRetransmitted()
+                    || highestTsnNewlyAcked.compareTo(retransmissionBoundaryTsn) >= 0;
         }
 
         /**

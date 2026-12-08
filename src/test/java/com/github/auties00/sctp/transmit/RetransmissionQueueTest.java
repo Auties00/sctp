@@ -50,6 +50,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.IntConsumer;
 import java.util.stream.IntStream;
 
 import static com.github.auties00.sctp.packet.SctpMath.roundDownTo4;
@@ -1364,45 +1365,70 @@ class RetransmissionQueueTest {
 
     @Test
     void abandonsRtxLimit2WhenNackedNineTimes() {
-        // Sends a lot of messages with max_retransmissions=2, then let one message become nacked 9
-        // times, which will make it abandon at that time.
+        // TSN 10 is sent with maxRetransmissions=2 and is lost on every transmission. Nine chunks
+        // (TSN 11..19) are sent in three batches of three (one batch after each transmission of
+        // TSN 10) so that their SACKs produce 3 miss indications per transmission (9 NACKs in
+        // total), triggering two retransmissions before abandoning TSN 10 on the 9th NACK.
         var events = new Events();
         var sq = new SendQueue(MTU, SctpOptions.defaults(), events);
         var rtx = createQueue(true, false, events);
 
-        for (var i = 0; i < 10; i++) {
-            sq.add(
-                    now,
-                    new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(new byte[4])),
-                    SendOptions.builder().maxRetransmissions(2).build());
-        }
+        IntConsumer addMessages = count -> {
+            for (var i = 0; i < count; i++) {
+                sq.add(
+                        now,
+                        new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(new byte[4])),
+                        SendOptions.builder().maxRetransmissions(2).build());
+            }
+        };
+        // Acks TSN 11..=highestTsn, reporting TSN 10 as missing.
+        IntConsumer sackWithTsn10Missing = highestTsn -> rtx.handleSack(
+                now,
+                new SackChunk(
+                        new TransmissionSequenceNumber(9),
+                        A_RWND,
+                        List.of(new GapAckBlock(2, highestTsn - 9)),
+                        List.of()));
+
+        // Batch 1 (TSN 11..13), sent with the initial transmission of TSN 10.
+        addMessages.accept(4);
         assertEquals(
-                IntStream.rangeClosed(10, 19).mapToObj(TransmissionSequenceNumber::new).toList(),
+                IntStream.rangeClosed(10, 13).mapToObj(TransmissionSequenceNumber::new).toList(),
                 getTsns(rtx.getChunksToSend(now, MTU, (bytes, _) -> sq.produce(now, bytes))));
 
-        for (var x = 11; x <= 18; x++) {
-            // Ack 9, 11->x->18
-            rtx.handleSack(
-                    now,
-                    new SackChunk(
-                            new TransmissionSequenceNumber(9),
-                            A_RWND,
-                            List.of(new GapAckBlock(2, x - 9)),
-                            List.of()));
+        // Ack TSN 11..13 - three NACKs for TSN 10, which will fast retransmit it.
+        for (var tsn = 11; tsn <= 13; tsn++) {
+            sackWithTsn10Missing.accept(tsn);
             assertFalse(rtx.shouldSendForwardTsn(now));
+        }
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                getTsns(rtx.getChunksForFastRetransmit(now, MTU)));
 
-            // Retransmit any chunks.
-            if (rtx.hasDataToBeFastRetransmitted()) {
-                rtx.getChunksForFastRetransmit(now, MTU);
-            } else {
-                rtx.getChunksToSend(now, MTU, (bytes, _) -> sq.produce(now, bytes));
-            }
+        // Batch 2 (TSN 14..16), sent after the first retransmission of TSN 10.
+        addMessages.accept(3);
+        assertEquals(
+                IntStream.rangeClosed(14, 16).mapToObj(TransmissionSequenceNumber::new).toList(),
+                getTsns(rtx.getChunksToSend(now, MTU, (bytes, _) -> sq.produce(now, bytes))));
+
+        // Ack TSN 14..16 - three more NACKs - second and last retransmission.
+        for (var tsn = 14; tsn <= 16; tsn++) {
+            sackWithTsn10Missing.accept(tsn);
+            assertFalse(rtx.shouldSendForwardTsn(now));
         }
 
-        // 9th time for TSN=10.
-        rtx.handleSack(
-                now,
-                new SackChunk(new TransmissionSequenceNumber(9), A_RWND, List.of(new GapAckBlock(2, 10)), List.of()));
+        // Batch 3 (TSN 17..19), sent together with the second retransmission of TSN 10.
+        addMessages.accept(3);
+        assertEquals(
+                List.of(new TransmissionSequenceNumber(10), new TransmissionSequenceNumber(17),
+                        new TransmissionSequenceNumber(18), new TransmissionSequenceNumber(19)),
+                getTsns(rtx.getChunksToSend(now, MTU, (bytes, _) -> sq.produce(now, bytes))));
+
+        // Ack TSN 17..19 - the 9th NACK abandons TSN 10.
+        for (var tsn = 17; tsn <= 18; tsn++) {
+            sackWithTsn10Missing.accept(tsn);
+            assertFalse(rtx.shouldSendForwardTsn(now));
+        }
+        sackWithTsn10Missing.accept(19);
         assertTrue(rtx.shouldSendForwardTsn(now));
         assertEquals(
                 List.of(
