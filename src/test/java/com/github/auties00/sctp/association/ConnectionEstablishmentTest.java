@@ -215,6 +215,45 @@ class ConnectionEstablishmentTest {
     }
 
     @Test
+    void tamperedCookieCannotWidenTheNegotiatedCapabilities() throws Exception {
+        var optionsA = defaultOptions().toBuilder().enableMessageInterleaving(true).build();
+        var optionsZ = defaultOptions().toBuilder()
+                .enableMessageInterleaving(false)
+                .announcedMaximumIncomingStreams(10)
+                .announcedMaximumOutgoingStreams(20)
+                .build();
+        var socketA = createSocket("A", optionsA);
+        var socketZ = createSocket("Z", optionsZ);
+
+        socketA.connect();
+        // A -> INIT -> Z
+        socketZ.handleInput(expectSentPacket(socketA.pollEvent()));
+        // A <- INIT_ACK <- Z
+        socketA.handleInput(expectSentPacket(socketZ.pollEvent()));
+        // A -> COOKIE_ECHO -> Z, with a cookie claiming interleaving, every stream and the
+        // largest receiver window.
+        var cookieEchoPacket = SctpPacket.fromBytes(expectSentPacket(socketA.pollEvent()), optionsA);
+        var cookie = ((CookieEchoChunk) cookieEchoPacket.chunks().getFirst()).cookie().clone();
+        Arrays.fill(cookie, 24, 28, (byte) 0xFF);
+        cookie[37] = 1;
+        Arrays.fill(cookie, 44, 48, (byte) 0xFF);
+        socketZ.handleInput(SctpPacket.builder(
+                        cookieEchoPacket.commonHeader().verificationTag(),
+                        optionsA.localPort(),
+                        optionsA.remotePort(),
+                        optionsA.mtu())
+                .add(new CookieEchoChunk(cookie))
+                .build());
+
+        var tcb = socketZ.association().tcb();
+        assertEquals(SocketState.CONNECTED, socketZ.state());
+        assertFalse(tcb.capabilities().messageInterleaving());
+        assertEquals(10, tcb.capabilities().negotiatedMaximumIncomingStreams());
+        assertEquals(20, tcb.capabilities().negotiatedMaximumOutgoingStreams());
+        assertTrue(tcb.retransmissionQueue().rwnd() <= optionsZ.maxSendBufferSize());
+    }
+
+    @Test
     void establishConnectionLostCookieAck() {
         var options = defaultOptions();
         var socketA = createSocket("A", options);

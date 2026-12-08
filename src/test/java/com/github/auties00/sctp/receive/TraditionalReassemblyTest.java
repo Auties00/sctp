@@ -19,6 +19,11 @@ import com.github.auties00.sctp.association.HandoverReadiness;
 import com.github.auties00.sctp.Message;
 import com.github.auties00.sctp.SuspendedAssociation;
 import com.github.auties00.sctp.StreamId;
+import com.github.auties00.sctp.PayloadProtocolId;
+import com.github.auties00.sctp.packet.DataFragment;
+import com.github.auties00.sctp.sequence.FragmentSequenceNumber;
+import com.github.auties00.sctp.sequence.MessageId;
+import com.github.auties00.sctp.sequence.StreamKey;
 import com.github.auties00.sctp.sequence.StreamSequenceNumber;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.packet.SkippedStream;
@@ -301,5 +306,28 @@ class TraditionalReassemblyTest {
 
         assertEquals(0, s.add(new TransmissionSequenceNumber(4), data4, messages::add));
         assertEquals(4, messages.size());
+    }
+
+    @Test
+    void orderedFragmentsAmbiguouslyFarAheadAreDropped() {
+        var s = new TraditionalReassembly();
+        var stream = StreamKey.ordered(new StreamId(1));
+        var messages = new ArrayList<Message>();
+
+        // Half of the SSN space ahead of the next expected SSN (0): its order is undefined.
+        assertEquals(0, s.add(new TransmissionSequenceNumber(1), fragment(stream, 0x8000, "a", true, false),
+                messages::add));
+        assertEquals(HandoverReadiness.READY, s.handoverReadiness());
+        // One less is still ahead, and is queued.
+        assertEquals(fragments(1), s.add(new TransmissionSequenceNumber(2), fragment(stream, 0x7FFF, "a", true, false),
+                messages::add));
+        assertTrue(messages.isEmpty());
+    }
+
+    private static DataFragment fragment(StreamKey stream, int ssn, String payload, boolean isBeginning,
+                                         boolean isEnd) {
+        return new DataFragment(stream, new StreamSequenceNumber(ssn), new MessageId(0),
+                new FragmentSequenceNumber(0), new PayloadProtocolId(53), bytes(payload),
+                isBeginning, isEnd);
     }
 }

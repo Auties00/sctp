@@ -48,7 +48,6 @@ import com.github.auties00.sctp.packet.Wire;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedHashSet;
 import java.util.List;
 
 /**
@@ -275,11 +274,11 @@ final class ConnectHandler {
             }
         }
 
-        var capabilities = computeCapabilities(
-                association.options,
+        var peerCapabilities = PeerCapabilities.fromParameters(
                 chunk.nbrOutboundStreams(),
                 chunk.nbrInboundStreams(),
                 chunk.parameters());
+        var capabilities = peerCapabilities.negotiate(association.options);
         var writeChecksum = !capabilities.zeroChecksum();
         var parameters = makeCapabilityParameters(association.options, capabilities.zeroChecksum());
         parameters.add(new StateCookieParameter(
@@ -290,7 +289,7 @@ final class ConnectHandler {
                         myInitialTsn,
                         chunk.aRwnd(),
                         tieTag,
-                        capabilities)
+                        peerCapabilities)
                         .serialize(association.options.implementation())));
         var initAck = new InitAckChunk(
                 myVerificationTag,
@@ -334,11 +333,11 @@ final class ConnectHandler {
             return;
         }
 
-        var capabilities = computeCapabilities(
-                association.options,
+        var capabilities = PeerCapabilities.fromParameters(
                 chunk.nbrOutboundStreams(),
                 chunk.nbrInboundStreams(),
-                chunk.parameters());
+                chunk.parameters())
+                .negotiate(association.options);
 
         byte[] cookie = null;
         for (var parameter : chunk.parameters()) {
@@ -596,8 +595,13 @@ final class ConnectHandler {
      * @param resetQueue whether the send queue's message identifiers are reset
      */
     private void establishNewTcb(SocketTime now, StateCookie cookie, boolean resetQueue) {
-        association.sendQueue.enableMessageInterleaving(cookie.capabilities().messageInterleaving());
-        association.sendQueue.limitInterleavedMessages(Integer.toUnsignedLong(cookie.aRwnd()));
+        // The cookie is not signed: negotiating the capabilities it carries again, and bounding
+        // the receiver window it carries, limits what a tampered cookie can change.
+        var capabilities = cookie.peerCapabilities().negotiate(association.options);
+        var aRwnd = (int) Math.min(Integer.toUnsignedLong(cookie.aRwnd()),
+                Integer.toUnsignedLong(association.options.maxSendBufferSize()));
+        association.sendQueue.enableMessageInterleaving(capabilities.messageInterleaving());
+        association.sendQueue.limitInterleavedMessages(Integer.toUnsignedLong(aRwnd));
 
         if (resetQueue) {
             association.sendQueue.reset();
@@ -611,8 +615,8 @@ final class ConnectHandler {
                 cookie.peerTag(),
                 cookie.peerInitialTsn(),
                 tieTag,
-                cookie.aRwnd(),
-                cookie.capabilities(),
+                aRwnd,
+                capabilities,
                 association.events);
         // The detected peer implementation and the RFC 3758 FORWARD-TSN rate limiter are
         // per-peer knowledge (upstream keeps both outside the TCB, where they survive the swap),
@@ -720,67 +724,6 @@ final class ConnectHandler {
             return SctpImplementation.USRSCTP;
         }
         return SctpImplementation.UNKNOWN;
-    }
-
-    /**
-     * Computes the association's capabilities by intersecting this socket's options with the
-     * parameters announced in the peer's INIT or INIT ACK chunk.
-     *
-     * @param options                the socket options
-     * @param peerNbrOutboundStreams the peer's announced number of outbound streams, an unsigned
-     *                               16-bit value
-     * @param peerNbrInboundStreams  the peer's announced number of inbound streams, an unsigned
-     *                               16-bit value
-     * @param parameters             the parameters of the received INIT or INIT ACK chunk
-     * @return the negotiated capabilities
-     */
-    private static Capabilities computeCapabilities(SctpOptions options,
-                                                    int peerNbrOutboundStreams,
-                                                    int peerNbrInboundStreams,
-                                                    List<Parameter> parameters) {
-        var supported = new LinkedHashSet<Integer>();
-        for (var parameter : parameters) {
-            // Only the first Supported Extensions parameter is considered.
-            if (parameter instanceof SupportedExtensionsParameter(byte[] chunkTypes)) {
-                for (var chunkType : chunkTypes) {
-                    supported.add(Byte.toUnsignedInt(chunkType));
-                }
-                break;
-            }
-        }
-
-        var hasForwardTsnSupportedParameter = false;
-        for (var parameter : parameters) {
-            if (parameter instanceof ForwardTsnSupportedParameter) {
-                hasForwardTsnSupportedParameter = true;
-                break;
-            }
-        }
-        var partialReliability = options.enablePartialReliability()
-                && (hasForwardTsnSupportedParameter || supported.contains(ForwardTsnChunk.TYPE));
-
-        var messageInterleaving = options.enableMessageInterleaving()
-                && supported.contains(IDataChunk.TYPE)
-                && supported.contains(IForwardTsnChunk.TYPE);
-
-        var peerZeroChecksum = ZeroChecksumMethod.NONE;
-        for (var parameter : parameters) {
-            // Only the first Zero Checksum Acceptable parameter is considered.
-            if (parameter instanceof ZeroChecksumAcceptableParameter zeroChecksumAcceptable) {
-                peerZeroChecksum = zeroChecksumAcceptable.errorDetectionMethod();
-                break;
-            }
-        }
-        var zeroChecksum = options.zeroChecksumMethod() != ZeroChecksumMethod.NONE
-                && options.zeroChecksumMethod() == peerZeroChecksum;
-
-        return new Capabilities(
-                partialReliability,
-                messageInterleaving,
-                supported.contains(ReConfigChunk.TYPE),
-                zeroChecksum,
-                Math.min(options.announcedMaximumIncomingStreams(), peerNbrOutboundStreams),
-                Math.min(options.announcedMaximumOutgoingStreams(), peerNbrInboundStreams));
     }
 
     /**

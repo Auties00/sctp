@@ -98,12 +98,14 @@ final class TraditionalReassembly implements ReassemblyStrategy {
     }
 
     @Override
-    public void resetStreams(List<StreamId> streams) {
-        ordered.forEach((id, stream) -> {
-            if (streams.isEmpty() || streams.contains(id)) {
-                stream.reset();
+    public int resetStreams(List<StreamId> streams) {
+        var releasedBytes = 0;
+        for (var entry : ordered.entrySet()) {
+            if (streams.isEmpty() || streams.contains(entry.getKey())) {
+                releasedBytes += entry.getValue().reset();
             }
-        });
+        }
+        return releasedBytes;
     }
 
     @Override
@@ -232,7 +234,7 @@ final class TraditionalReassembly implements ReassemblyStrategy {
          * @throws IllegalStateException always: reaching this would be a bug in the
          *                               implementation
          */
-        void reset() {
+        int reset() {
             throw new IllegalStateException("unordered streams are never reset");
         }
 
@@ -332,8 +334,10 @@ final class TraditionalReassembly implements ReassemblyStrategy {
          *         were assembled and delivered than were added
          */
         int add(TransmissionSequenceNumber tsn, DataFragment data, Consumer<Message> onReassembled) {
-            if (data.ssn().compareTo(nextSsn) < 0) {
-                // Already delivered or skipped.
+            if (!data.ssn().equals(nextSsn) && !data.ssn().isGreaterThan(nextSsn)) {
+                // Already delivered, skipped, or ambiguously too far ahead: keeping only SSNs
+                // within half of the sequence space from the next one keeps the serial number
+                // order of the queued keys total.
                 return 0;
             }
 
@@ -379,10 +383,14 @@ final class TraditionalReassembly implements ReassemblyStrategy {
 
         /**
          * Resets this stream to expect SSN zero next, discarding all unassembled chunks.
+         *
+         * @return the queue charge of the discarded chunks
          */
-        void reset() {
+        int reset() {
+            var releasedBytes = intervals.totalCharge();
             nextSsn = new StreamSequenceNumber(0);
             intervals = new IntervalList<>(maxMessageSize);
+            return releasedBytes;
         }
 
         /**

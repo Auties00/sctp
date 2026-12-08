@@ -270,7 +270,7 @@ public final class ReassemblyQueue {
      * sanity checked by the caller, e.g. by the {@link DataTracker}.
      *
      * <p>If a stream reset is deferred and the fragment belongs to one of the affected streams
-     * beyond the sender's last assigned TSN, the operation is deferred (but its bytes are counted)
+     * (every stream, when the reset names none) beyond the sender's last assigned TSN, the operation is deferred (but its bytes are counted)
      * and replayed when the reset is performed.
      *
      * @param tsn  the transmission sequence number of the chunk
@@ -278,8 +278,10 @@ public final class ReassemblyQueue {
      */
     public void add(TransmissionSequenceNumber tsn, DataFragment data) {
         if (deferredResetStreams != null) {
+            // An empty list of streams resets all streams (RFC 6525 section 4.1).
             if (tsn.compareTo(deferredResetStreams.senderLastAssignedTsn()) > 0
-                    && deferredResetStreams.streams().contains(data.streamKey().id())) {
+                    && (deferredResetStreams.streams().isEmpty()
+                        || deferredResetStreams.streams().contains(data.streamKey().id()))) {
                 queuedBytes += charge(data.payloadLength());
                 deferredResetStreams.deferredOperations()
                         .add(new DeferredOperation.Data(tsn, data));
@@ -583,7 +585,7 @@ public final class ReassemblyQueue {
      * @param streams the streams to reset, or an empty list to reset all streams
      */
     public void resetStreamsAndLeaveDeferredReset(List<StreamId> streams) {
-        this.streams.resetStreams(streams);
+        queuedBytes -= this.streams.resetStreams(streams);
         // The field is cleared BEFORE replaying, so that the replayed operations are not deferred
         // again.
         var deferred = deferredResetStreams;

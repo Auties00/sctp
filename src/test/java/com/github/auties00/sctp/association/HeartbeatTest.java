@@ -173,6 +173,44 @@ class HeartbeatTest {
     }
 
     @Test
+    void closeConnectionIfHeartbeatAckIsInvalid() throws Exception {
+        var options = defaultOptions().toBuilder()
+                .heartbeatInterval(Duration.ofSeconds(30))
+                .maxRetransmissions(0)
+                .build();
+        var now = SocketTime.zero();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", options);
+        connectSockets(socketA, socketZ);
+
+        now = now.plus(options.heartbeatInterval());
+        socketA.advanceTime(now);
+        var hbPacket = SctpPacket.fromBytes(expectSentPacket(socketA.pollEvent()), options);
+        assertInstanceOf(HeartbeatRequestChunk.class, hbPacket.chunks().get(0));
+
+        // An invalid HEARTBEAT ACK, with the wrong nonce.
+        var invalidAckPacket = SctpPacket.builder(
+                socketA.verificationTag(),
+                options.localPort(),
+                options.remotePort(),
+                options.mtu())
+                .add(new HeartbeatAckChunk(List.of(new HeartbeatInfoParameter(
+                        new byte[]{(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}))))
+                .build();
+        socketA.handleInput(invalidAckPacket);
+
+        // Letting the heartbeat expire, as the invalid ack must not have stopped the timeout.
+        now = now.plus(options.rtoInitial());
+        socketA.advanceTime(now);
+
+        var abortPacket = SctpPacket.fromBytes(expectSentPacket(socketA.pollEvent()), options);
+        assertInstanceOf(AbortChunk.class, abortPacket.chunks().get(0));
+
+        assertEquals(TOO_MANY_RETRIES, expectOnAborted(socketA.pollEvent()));
+        expectNoEvent(socketA.pollEvent());
+    }
+
+    @Test
     void closeConnectionAfterSecondLostHeartbeat() throws Exception {
         var options = defaultOptions().toBuilder()
                 .heartbeatInterval(Duration.ofSeconds(30))

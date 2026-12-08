@@ -228,7 +228,10 @@ final class DataHandler {
     /**
      * Handles a received FORWARD-TSN or I-FORWARD-TSN chunk:
      * advances the data tracker's cumulative acked TSN and, when it moved, lets the reassembly
-     * queue skip over the abandoned chunks.
+     * queue skip over the abandoned chunks. A chunk whose new cumulative TSN lies outside the
+     * window of TSNs the data tracker accepts is discarded, as a DATA chunk with such a TSN is:
+     * otherwise a peer could move the cumulative ack up to 2^31 - 1 ahead, after which every
+     * legitimate DATA chunk would be dropped as a duplicate.
      *
      * @param now              the current time
      * @param newCumulativeTsn the new cumulative acked TSN announced by the peer
@@ -239,6 +242,11 @@ final class DataHandler {
                           List<? extends SkippedStream> skippedStreams) {
         var tcb = association.tcb();
         if (tcb != null) {
+            if (!tcb.dataTracker().isTsnValid(newCumulativeTsn)) {
+                LOGGER.log(System.Logger.Level.DEBUG,
+                        () -> "Dropping FORWARD-TSN with invalid TSN " + newCumulativeTsn);
+                return;
+            }
             var queue = tcb.reassemblyQueue();
             if (newCumulativeTsn.compareTo(tcb.dataTracker().lastCumulativeAckedTsn()) > 0
                     && !queue.hasRoomForForwardTsn(newCumulativeTsn, skippedStreams)) {

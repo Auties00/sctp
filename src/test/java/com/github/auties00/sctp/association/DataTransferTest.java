@@ -26,7 +26,9 @@ import com.github.auties00.sctp.packet.PacketParseException;
 import com.github.auties00.sctp.packet.SctpPacket;
 import com.github.auties00.sctp.packet.cause.ErrorCause;
 import com.github.auties00.sctp.packet.cause.UnrecognizedChunkErrorCause;
+import com.github.auties00.sctp.packet.chunk.DataChunk;
 import com.github.auties00.sctp.packet.chunk.ErrorChunk;
+import com.github.auties00.sctp.packet.chunk.ForwardTsnChunk;
 import com.github.auties00.sctp.packet.chunk.SackChunk;
 import com.github.auties00.sctp.packet.chunk.UnknownChunk;
 import org.junit.jupiter.api.Test;
@@ -227,5 +229,37 @@ class DataTransferTest {
         packet = expectSentPacket(socketZ.pollEvent());
         parsed = SctpPacket.fromBytes(packet, options);
         assertTrue(parsed.chunks().stream().anyMatch(c -> c instanceof SackChunk));
+    }
+
+    @Test
+    void handleForwardTsnRejectsInvalidTsn() throws Exception {
+        var options = defaultOptions();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", options);
+        connectSockets(socketA, socketZ);
+
+        // Z sends a message to A; the legitimate DATA chunk is captured.
+        socketZ.send(new Message(new StreamId(1), new PayloadProtocolId(51), ByteBuffer.wrap(bytes("hello"))),
+                SendOptions.defaults());
+        var packetBytes = expectSentPacket(socketZ.pollEvent());
+        var packet = SctpPacket.fromBytes(packetBytes, options);
+        var validTsn = ((DataChunk) packet.chunks().getFirst()).tsn();
+
+        // A forged FORWARD-TSN with a TSN far outside the outstanding window.
+        var invalidTsn = validTsn.plus(200_000);
+        var forwardTsnPacket = SctpPacket.builder(
+                socketA.verificationTag(),
+                options.localPort(),
+                options.remotePort(),
+                options.mtu())
+                .add(new ForwardTsnChunk(invalidTsn, List.of()))
+                .build();
+        socketA.handleInput(forwardTsnPacket);
+
+        // Had the forged FORWARD-TSN moved the cumulative ack, the legitimate DATA chunk would be
+        // dropped as a duplicate.
+        socketA.handleInput(packetBytes);
+        var message = socketA.nextMessage().orElseThrow();
+        assertArrayEquals(bytes("hello"), toArray(message.payload()));
     }
 }

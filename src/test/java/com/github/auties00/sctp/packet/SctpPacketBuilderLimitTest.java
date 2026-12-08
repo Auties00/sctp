@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -15,20 +14,30 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class SctpPacketBuilderLimitTest {
     @Test
-    void chunkThatDoesNotFitIsRefused() {
+    void chunkThatDoesNotFitIsDropped() {
         var builder = SctpPacket.builder(1, 5000, 5000, 100);
         // 12 header bytes leave 88: an 84-byte value plus the 4-byte chunk header fits exactly
         var exact = new UnknownChunk(0xC9, 0, new byte[84]);
         var tooLarge = new UnknownChunk(0xC9, 0, new byte[85]);
         assertTrue(builder.fits(exact));
         assertFalse(builder.fits(tooLarge));
-        assertThrows(IllegalArgumentException.class, () -> builder.add(tooLarge));
-        assertTrue(builder.isEmpty(), "a refused chunk left the builder changed");
+        builder.add(tooLarge);
+        assertTrue(builder.isEmpty(), "a dropped chunk left the builder changed");
 
         builder.add(exact);
         assertEquals(0, builder.bytesRemaining());
         assertFalse(builder.fits(new UnknownChunk(0xC9, 0, new byte[0])));
-        assertThrows(IllegalArgumentException.class, () -> builder.add(new UnknownChunk(0xC9, 0, new byte[0])));
-        assertEquals(100, builder.build().length);
+        builder.add(new UnknownChunk(0xC9, 0, new byte[0]));
+        var packet = builder.build();
+        assertEquals(100, packet.length);
+    }
+
+    @Test
+    void roomLeftInAPacketSmallerThanItsHeaderIsZero() {
+        var builder = SctpPacket.builder(1, 5000, 5000, 8);
+        assertEquals(0, builder.bytesRemaining());
+        assertFalse(builder.fits(new UnknownChunk(0xC9, 0, new byte[0])));
+        builder.add(new UnknownChunk(0xC9, 0, new byte[0]));
+        assertTrue(builder.isEmpty());
     }
 }

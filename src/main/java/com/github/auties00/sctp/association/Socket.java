@@ -36,6 +36,7 @@ import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.jfr.PacketReceivedEvent;
 import com.github.auties00.sctp.transmit.SendQueue;
 import com.github.auties00.sctp.packet.chunk.AbortChunk;
+import com.github.auties00.sctp.packet.chunk.Chunk;
 import com.github.auties00.sctp.packet.chunk.CookieAckChunk;
 import com.github.auties00.sctp.packet.chunk.CookieEchoChunk;
 import com.github.auties00.sctp.packet.DataFragment;
@@ -58,6 +59,7 @@ import com.github.auties00.sctp.packet.chunk.ShutdownCompleteChunk;
 import com.github.auties00.sctp.packet.SkippedStream;
 import com.github.auties00.sctp.packet.chunk.UnknownChunk;
 import com.github.auties00.sctp.packet.cause.ErrorCause;
+import com.github.auties00.sctp.packet.cause.ProtocolViolationErrorCause;
 import com.github.auties00.sctp.packet.cause.UnrecognizedChunkErrorCause;
 import com.github.auties00.sctp.packet.cause.UserInitiatedAbortErrorCause;
 
@@ -365,7 +367,7 @@ public final class Socket implements AutoCloseable {
             if (tcb != null && association.claimReply(Association.Reply.UNRECOGNIZED_CHUNK_ERROR)) {
                 var packet = tcb.newPacket();
                 // The ERROR chunk header and the cause header take four bytes each
-                var room = SctpMath.roundDownTo4(packet.bytesRemaining() - 8);
+                var room = SctpMath.roundDownTo4(Math.max(0, packet.bytesRemaining() - 8));
                 var serialized = new byte[Math.min(chunk.serializedSize(), room)];
                 if (serialized.length == chunk.serializedSize()) {
                     chunk.serializeTo(serialized, 0);
@@ -516,6 +518,9 @@ public final class Socket implements AutoCloseable {
         chunks:
         for (int index = 0, count = received.size(); index < count; index++) {
             var chunk = received.get(index);
+            if (!validateChunk(chunk)) {
+                break;
+            }
             switch (chunk) {
                 case DataChunk(TransmissionSequenceNumber tsn, DataFragment data) ->
                         association.dataHandler.handleData(now, tsn, data);
@@ -551,6 +556,45 @@ public final class Socket implements AutoCloseable {
             }
         }
         association.dataHandler.maybeSendSack(now);
+    }
+
+    /**
+     * Checks that a received chunk is one the negotiated capabilities allow, aborting the
+     * association with a Protocol Violation error cause and {@link ErrorKind#PROTOCOL_VIOLATION}
+     * if it is not: DATA and FORWARD-TSN chunks are not allowed once message interleaving is
+     * negotiated, and I-DATA and I-FORWARD-TSN chunks are allowed only then (RFC 8260 sections 2
+     * and 2.3.1); FORWARD-TSN and I-FORWARD-TSN chunks are allowed only when partial reliability
+     * is negotiated (RFC 3758 section 3.3.1). Without an association every chunk passes.
+     *
+     * @param chunk the received chunk
+     * @return true if the chunk may be handled, false if the association was aborted
+     */
+    private boolean validateChunk(Chunk chunk) {
+        var tcb = association.tcb();
+        if (tcb == null) {
+            return true;
+        }
+        var interleaving = tcb.capabilities().messageInterleaving();
+        var partialReliability = tcb.capabilities().partialReliability();
+        var reason = switch (chunk) {
+            case DataChunk _, ForwardTsnChunk _ when interleaving ->
+                    "DATA/FORWARD-TSN chunk received when message interleaving is negotiated";
+            case IDataChunk _, IForwardTsnChunk _ when !interleaving ->
+                    "I-DATA/I-FORWARD-TSN chunk received when message interleaving is not negotiated";
+            case ForwardTsnChunk _, IForwardTsnChunk _ when !partialReliability ->
+                    "FORWARD-TSN/I-FORWARD-TSN chunk received when partial reliability is not negotiated";
+            default -> null;
+        };
+        if (reason == null) {
+            return true;
+        }
+        association.events.add(new SocketEvent.SendPacket(
+                tcb.newPacket()
+                        .add(new AbortChunk(false, List.of(new ProtocolViolationErrorCause(reason))))
+                        .build()));
+        association.counters.packetSent();
+        association.internalClose(ErrorKind.PROTOCOL_VIOLATION, reason);
+        return false;
     }
 
     /**

@@ -19,7 +19,11 @@ import com.github.auties00.sctp.association.HandoverReadiness;
 import com.github.auties00.sctp.Message;
 import com.github.auties00.sctp.SuspendedAssociation;
 import com.github.auties00.sctp.StreamId;
+import com.github.auties00.sctp.PayloadProtocolId;
+import com.github.auties00.sctp.packet.DataFragment;
+import com.github.auties00.sctp.sequence.FragmentSequenceNumber;
 import com.github.auties00.sctp.sequence.MessageId;
+import com.github.auties00.sctp.sequence.StreamSequenceNumber;
 import com.github.auties00.sctp.sequence.StreamKey;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.packet.SkippedStream;
@@ -356,5 +360,56 @@ class InterleavedReassemblyTest {
         assertEquals(0, streams2.add(new TransmissionSequenceNumber(3), data, messages::add));
         assertEquals(1, messages.size());
         assertArrayEquals(bytes("efgh"), toArray(messages.get(0).payload()));
+    }
+
+    @Test
+    void unorderedInterleavedStreamsSupportExtremeMidDistances() {
+        var s = new InterleavedReassembly();
+        var stream = StreamKey.unordered(new StreamId(1));
+        var messages = new ArrayList<Message>();
+        var queued = 0;
+
+        // Two messages whose MIDs are exactly the maximum serial number distance apart, each
+        // compared greater than the other in serial number order.
+        for (var mid : new int[]{0, 1 << 31}) {
+            queued += s.add(new TransmissionSequenceNumber(1), fragment(stream, mid, 0, "a", true, false),
+                    messages::add);
+        }
+        assertEquals(fragments(2), queued);
+        assertTrue(messages.isEmpty());
+
+        // Every message still finds its first fragment.
+        for (var mid : new int[]{0, 1 << 31}) {
+            queued += s.add(new TransmissionSequenceNumber(2), fragment(stream, mid, 1, "b", false, true),
+                    messages::add);
+        }
+        assertEquals(0, queued);
+        assertEquals(2, messages.size());
+        for (var message : messages) {
+            assertArrayEquals(bytes("ab"), toArray(message.payload()));
+        }
+    }
+
+    private static DataFragment fragment(StreamKey stream, int mid, int fsn, String payload,
+                                         boolean isBeginning, boolean isEnd) {
+        return new DataFragment(stream, new StreamSequenceNumber(0), new MessageId(mid),
+                new FragmentSequenceNumber(fsn), new PayloadProtocolId(53), bytes(payload),
+                isBeginning, isEnd);
+    }
+
+    @Test
+    void orderedFragmentsAmbiguouslyFarAheadAreDropped() {
+        var s = new InterleavedReassembly();
+        var stream = StreamKey.ordered(new StreamId(1));
+        var messages = new ArrayList<Message>();
+
+        // Half of the MID space ahead of the next expected MID (0): its order is undefined.
+        assertEquals(0, s.add(new TransmissionSequenceNumber(1), fragment(stream, 1 << 31, 0, "a", true, false),
+                messages::add));
+        assertEquals(HandoverReadiness.READY, s.handoverReadiness());
+        // One less is still ahead, and is queued.
+        assertEquals(fragments(1), s.add(new TransmissionSequenceNumber(2),
+                fragment(stream, 0x7FFF_FFFF, 0, "a", true, false), messages::add));
+        assertTrue(messages.isEmpty());
     }
 }

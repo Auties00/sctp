@@ -43,6 +43,8 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
      */
     public static final int COMMON_HEADER_SIZE = 12;
 
+    private static final System.Logger LOGGER = System.getLogger(SctpPacket.class.getName());
+
     private static final int CHUNK_TLV_SIZE = 4;
 
     /**
@@ -309,20 +311,21 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
          * to a four-byte boundary (by the common header too, on the first call), and the chunk is
          * serialized at that place by {@link #build()}.
          *
-         * <p>A packet never grows past its maximum size: a chunk that does not fit is refused,
-         * so a caller adding a chunk whose size it does not control checks {@link #fits(Chunk)}
-         * first.
+         * <p>A packet never grows past its maximum size: a chunk that does not fit is dropped
+         * and the builder is left unchanged, so a caller adding a chunk whose size it does not
+         * control checks {@link #fits(Chunk)} first. Dropping it, rather than failing, keeps a
+         * sizing mistake from taking the association down with the thread that handles it; the
+         * dropped chunk is logged at debug level.
          *
          * @param chunk the chunk to add
          * @return this builder
-         * @throws IllegalArgumentException if the chunk does not fit, see {@link #fits(Chunk)};
-         *                                  the builder is left unchanged
          */
         public Builder add(Chunk chunk) {
             if (!fits(chunk)) {
-                throw new IllegalArgumentException("A chunk of " + chunk.serializedSize()
-                        + " bytes does not fit in the " + bytesRemaining()
-                        + " bytes left in the packet");
+                LOGGER.log(System.Logger.Level.DEBUG, () -> "Dropping a chunk of "
+                        + chunk.serializedSize() + " bytes that does not fit in the "
+                        + bytesRemaining() + " bytes left in the packet");
+                return this;
             }
             if (size == 0) {
                 size = COMMON_HEADER_SIZE;
@@ -351,9 +354,9 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
         public int bytesRemaining() {
             if (size == 0) {
                 // The common packet header hasn't been written yet.
-                return maxPacketSize - COMMON_HEADER_SIZE;
+                return Math.max(0, maxPacketSize - COMMON_HEADER_SIZE);
             }
-            return maxPacketSize - size;
+            return Math.max(0, maxPacketSize - size);
         }
 
         /**

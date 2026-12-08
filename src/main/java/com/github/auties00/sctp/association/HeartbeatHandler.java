@@ -101,16 +101,16 @@ final class HeartbeatHandler {
     }
 
     /**
-     * Handles a received HEARTBEAT ACK chunk: stops the
-     * heartbeat timeout timer and, if the echoed heartbeat info matches the current heartbeat
-     * counter, resets the transmission error counter. An ACK without a well-formed heartbeat info
+     * Handles a received HEARTBEAT ACK chunk: if the echoed heartbeat info matches the current
+     * heartbeat counter, stops the heartbeat timeout timer and resets the transmission error
+     * counter. An ACK echoing another counter changes nothing, so a peer cannot keep a dead path
+     * alive by answering with any HEARTBEAT ACK. An ACK without a well-formed heartbeat info
      * parameter reports a parse error event.
      *
      * @param now   the current time on the socket's timeline
      * @param chunk the received HEARTBEAT ACK chunk
      */
     void handleHeartbeatAck(SocketTime now, HeartbeatAckChunk chunk) {
-        association.heartbeat.timeout.stop();
         HeartbeatInfoParameter heartbeatInfo = null; // only the first info parameter is considered
         for (var parameter : chunk.parameters()) {
             if (parameter instanceof HeartbeatInfoParameter p) {
@@ -121,6 +121,7 @@ final class HeartbeatHandler {
         if (heartbeatInfo != null && heartbeatInfo.info().length == 4) {
             var counter = Wire.readU32(heartbeatInfo.info(), 0);
             if (counter == association.heartbeat.counter) {
+                association.heartbeat.timeout.stop();
                 var _ = now.since(association.heartbeat.sentTime); // RTT computed but deliberately discarded, as upstream does
                 // From <https://datatracker.ietf.org/doc/html/rfc9260#section-8.1>:
                 //
