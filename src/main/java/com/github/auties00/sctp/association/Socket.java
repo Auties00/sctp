@@ -367,7 +367,7 @@ public final class Socket implements AutoCloseable {
             if (tcb != null && association.claimReply(Association.Reply.UNRECOGNIZED_CHUNK_ERROR)) {
                 var packet = tcb.newPacket();
                 // The ERROR chunk header and the cause header take four bytes each
-                var room = SctpMath.roundDownTo4(packet.bytesRemaining() - 8);
+                var room = SctpMath.roundDownTo4(Math.max(0, packet.bytesRemaining() - 8));
                 var serialized = new byte[Math.min(chunk.serializedSize(), room)];
                 if (serialized.length == chunk.serializedSize()) {
                     chunk.serializeTo(serialized, 0);

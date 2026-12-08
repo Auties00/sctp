@@ -19,7 +19,9 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.github.auties00.sctp.packet.ChunkParseException;
+import com.github.auties00.sctp.packet.Wire;
 import com.github.auties00.sctp.packet.parameter.RawParameter;
 
 class MissingMandatoryParameterErrorCauseTest {
@@ -33,5 +35,17 @@ class MissingMandatoryParameterErrorCauseTest {
         var error = MissingMandatoryParameterErrorCause.parse(
                 RawParameter.fromBytes(serialized, 0).parameter());
         assertEquals(List.of(7, 13), error.missingParameters());
+    }
+
+    @Test
+    void failToDeserializeOnNumParamsOverflow() {
+        for (var numParams : new int[]{0x8000_0000, 0xFFFF_FFFF}) {
+            var value = new byte[6];
+            Wire.writeU32(value, 0, numParams);
+            var raw = new RawParameter(MissingMandatoryParameterErrorCause.TYPE, value, 0, value.length);
+            var exception = assertThrows(ChunkParseException.class,
+                    () -> MissingMandatoryParameterErrorCause.parse(raw));
+            assertEquals(ChunkParseException.Kind.INVALID_LENGTH, exception.kind());
+        }
     }
 }

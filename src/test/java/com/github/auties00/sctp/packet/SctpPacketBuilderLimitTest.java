@@ -31,4 +31,13 @@ class SctpPacketBuilderLimitTest {
         var packet = builder.build();
         assertEquals(100, packet.length);
     }
+
+    @Test
+    void roomLeftInAPacketSmallerThanItsHeaderIsZero() {
+        var builder = SctpPacket.builder(1, 5000, 5000, 8);
+        assertEquals(0, builder.bytesRemaining());
+        assertFalse(builder.fits(new UnknownChunk(0xC9, 0, new byte[0])));
+        builder.add(new UnknownChunk(0xC9, 0, new byte[0]));
+        assertTrue(builder.isEmpty());
+    }
 }

@@ -354,9 +354,9 @@ public record SctpPacket(CommonHeader commonHeader, List<Chunk> chunks) {
         public int bytesRemaining() {
             if (size == 0) {
                 // The common packet header hasn't been written yet.
-                return maxPacketSize - COMMON_HEADER_SIZE;
+                return Math.max(0, maxPacketSize - COMMON_HEADER_SIZE);
             }
-            return maxPacketSize - size;
+            return Math.max(0, maxPacketSize - size);
         }
 
         /**
