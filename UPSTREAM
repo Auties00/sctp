@@ -5,4 +5,4 @@
 # target, apply the behavioral fixes to the matching classes and tests, then update this file.
 #
 # repository                          commit                                    date        crate version
-https://github.com/webrtc/dcsctp     d6779789c5b2992c502553a7673fe23e6032b15a  2026-07-07  0.1.13 plus unreleased changes
+https://github.com/webrtc/dcsctp     47da144588680d084d8b3774320d5ac791fbf2be  2026-11-17  0.1.18 plus unreleased changes
