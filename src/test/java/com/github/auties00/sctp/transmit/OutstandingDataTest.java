@@ -671,8 +671,9 @@ class OutstandingDataTest {
         assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 23)), true).hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
         assertTrue(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 24)), true).hasPacketLoss);
+        // It is fast retransmitted again, even though in fast recovery.
         assertEquals(List.of(new TransmissionSequenceNumber(10)),
-                buf.drainChunksToRetransmit(now(), 1000).stream().map(SentChunk::tsn).toList());
+                buf.drainChunksToFastRetransmit(now(), 1000).stream().map(SentChunk::tsn).toList());
     }
 
     @Test

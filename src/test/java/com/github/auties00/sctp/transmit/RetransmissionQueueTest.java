@@ -1416,11 +1416,13 @@ class RetransmissionQueueTest {
             assertFalse(rtx.shouldSendForwardTsn(now));
         }
 
-        // Batch 3 (TSN 17..19), sent together with the second retransmission of TSN 10.
+        // The second retransmission is also a fast retransmission, even though the endpoint is in
+        // fast recovery. New data (TSN 17..19) is sent after it.
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                getTsns(rtx.getChunksForFastRetransmit(now, MTU)));
         addMessages.accept(3);
         assertEquals(
-                List.of(new TransmissionSequenceNumber(10), new TransmissionSequenceNumber(17),
-                        new TransmissionSequenceNumber(18), new TransmissionSequenceNumber(19)),
+                IntStream.rangeClosed(17, 19).mapToObj(TransmissionSequenceNumber::new).toList(),
                 getTsns(rtx.getChunksToSend(now, MTU, (bytes, _) -> sq.produce(now, bytes))));
 
         // Ack TSN 17..19 - the 9th NACK abandons TSN 10.
@@ -1444,6 +1446,48 @@ class RetransmissionQueueTest {
                         new ChunkStateEntry(new TransmissionSequenceNumber(18), ChunkState.ACKED),
                         new ChunkStateEntry(new TransmissionSequenceNumber(19), ChunkState.ACKED)),
                 rtx.chunkStates());
+    }
+
+    @Test
+    void fastRetransmitsLossDetectedWhileInFastRecovery() {
+        var events = new Events();
+        var sq = new SendQueue(MTU, SctpOptions.defaults(), events);
+        var rtx = createQueue(true, false, events);
+
+        for (var i = 0; i < 8; i++) {
+            addMessage(sq);
+        }
+
+        // Send TSN 10 to 17. TSN 10 and TSN 14 are lost.
+        assertEquals(
+                IntStream.rangeClosed(10, 17).mapToObj(TransmissionSequenceNumber::new).toList(),
+                getTsns(rtx.getChunksToSend(now, MTU, (bytes, _) -> sq.produce(now, bytes))));
+        var initialCwnd = rtx.cwnd();
+
+        // SACKs for TSN 11 to 13 give TSN 10 three miss indications. It's fast retransmitted and
+        // the endpoint enters fast recovery, with exit point 17.
+        for (var tsn = 11; tsn <= 13; tsn++) {
+            rtx.handleSack(now, new SackChunk(new TransmissionSequenceNumber(9), A_RWND,
+                    List.of(new GapAckBlock(2, tsn - 9)), List.of()));
+        }
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                getTsns(rtx.getChunksForFastRetransmit(now, MTU)));
+        assertTrue(rtx.handoverReadiness().contains(HandoverReadiness.RETRANSMISSION_QUEUE_FAST_RECOVERY));
+        var cwndInFastRecovery = rtx.cwnd();
+        assertTrue(cwndInFastRecovery < initialCwnd);
+
+        // SACKs for TSN 15 to 17 give TSN 14 three miss indications, while still in fast recovery.
+        // It must also be fast retransmitted, i.e. without waiting for cwnd to allow it, but
+        // without reducing cwnd again.
+        for (var tsn = 15; tsn <= 17; tsn++) {
+            rtx.handleSack(now, new SackChunk(new TransmissionSequenceNumber(9), A_RWND,
+                    List.of(new GapAckBlock(2, 4), new GapAckBlock(6, tsn - 9)), List.of()));
+        }
+        assertTrue(rtx.handoverReadiness().contains(HandoverReadiness.RETRANSMISSION_QUEUE_FAST_RECOVERY));
+        assertTrue(rtx.hasDataToBeFastRetransmitted());
+        assertEquals(List.of(new TransmissionSequenceNumber(14)),
+                getTsns(rtx.getChunksForFastRetransmit(now, MTU)));
+        assertEquals(cwndInFastRecovery, rtx.cwnd());
     }
 
     @Test

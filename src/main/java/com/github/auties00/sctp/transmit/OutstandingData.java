@@ -200,7 +200,18 @@ final class OutstandingData {
                 // peer generated before the retransmission reached it. Those are not miss
                 // indications for the retransmitted chunk.
                 if (outstandingData.get((int) offset - 1).isMissIndication(ackInfo.highestTsnAcked)) {
-                    ackInfo.hasPacketLoss |= nackChunk(now, (int) offset - 1, null, false, !isInFastRecovery);
+                    // From <https://datatracker.ietf.org/doc/html/rfc9260#section-7.2.4>:
+                    //
+                    //   3) Determine how many of the earliest (i.e., lowest TSN) DATA chunks marked
+                    //   for retransmission will fit into a single packet [...] Retransmit those K
+                    //   DATA chunks in a single packet. When a Fast Retransmit is being performed,
+                    //   the sender SHOULD ignore the value of cwnd and SHOULD NOT delay
+                    //   retransmission for this single packet.
+                    //
+                    // This applies to every chunk that reaches the miss indication threshold,
+                    // whether or not the endpoint is already in fast recovery. Only the
+                    // cwnd/ssthresh adjustment (step 2) is skipped while in fast recovery.
+                    ackInfo.hasPacketLoss |= nackChunk(now, (int) offset - 1, null, false, true);
                 }
             }
             prevBlockLastAcked = base + block.end();
@@ -219,7 +230,10 @@ final class OutstandingData {
 
     /**
      * Nacks the item at {@code index}, possibly marking it for retransmission or abandoning it
-     * (when it reached its retransmission limit or has expired at {@code now}).
+     * (when it reached its retransmission limit or has expired at {@code now}). If
+     * {@code doFastRetransmit} is set and the item has been nacked enough times to be
+     * retransmitted, it is scheduled to be fast retransmitted, without regard to cwnd: this is
+     * done for losses detected by SACKs, but not for those detected by T3-rtx expiry.
      *
      * @param tsn the TSN of that item, or null to build it only when the nack keeps it
      * @return true if the chunk was marked for retransmission or abandoned, indicating packet loss
