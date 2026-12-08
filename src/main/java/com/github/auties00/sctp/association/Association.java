@@ -410,9 +410,11 @@ final class Association {
                     heartbeat.interval.start(now);
                 }
 
+                var setImmediateSackBit = tcb.retransmissionQueue().cwnd()
+                        < (long) options.immediateSackUnderCwndMtus() * options.mtu();
                 for (int index = 0, count = chunks.size(); index < count; index++) {
                     var chunk = chunks.get(index);
-                    builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data()));
+                    builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data(), setImmediateSackBit));
                 }
             }
 

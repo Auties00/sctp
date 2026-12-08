@@ -306,7 +306,7 @@ final class DataHandler {
             return;
         }
         for (var chunk : chunks) {
-            builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data()));
+            builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data(), false));
         }
 
         assert !builder.isEmpty();

@@ -382,15 +382,16 @@ final class TransmissionControlBlock {
      * Wraps data in the data chunk variant negotiated for this association: an I-DATA chunk when
      * message interleaving is used, a DATA chunk otherwise.
      *
-     * @param tsn  the transmission sequence number of the chunk
-     * @param data the data to wrap
+     * @param tsn          the transmission sequence number of the chunk
+     * @param data         the data to wrap
+     * @param immediateAck whether to set the I (Immediate SACK) bit
      * @return the data chunk
      */
-    Chunk makeDataChunk(TransmissionSequenceNumber tsn, DataFragment data) {
+    Chunk makeDataChunk(TransmissionSequenceNumber tsn, DataFragment data, boolean immediateAck) {
         if (capabilities.messageInterleaving()) {
-            return new IDataChunk(tsn, data);
+            return new IDataChunk(tsn, data, immediateAck);
         }
-        return new DataChunk(tsn, data);
+        return new DataChunk(tsn, data, immediateAck);
     }
 
     /**

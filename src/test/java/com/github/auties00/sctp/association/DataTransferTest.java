@@ -20,6 +20,7 @@ import com.github.auties00.sctp.Message;
 import com.github.auties00.sctp.PayloadProtocolId;
 import com.github.auties00.sctp.StreamId;
 import com.github.auties00.sctp.exception.SendException;
+import com.github.auties00.sctp.sequence.StreamKey;
 import com.github.auties00.sctp.association.SendOptions;
 import com.github.auties00.sctp.timer.SocketTime;
 import com.github.auties00.sctp.packet.PacketParseException;
@@ -264,5 +265,86 @@ class DataTransferTest {
         var sack2 = expectSentPacket(socketZ.pollEvent());
         assertInstanceOf(SackChunk.class, SctpPacket.fromBytes(sack2, options).chunks().getFirst());
         assertEquals(SocketTime.infiniteFuture(), socketZ.pollTimeout());
+    }
+
+    @Test
+    void lowCongestionWindowSetsIsackBit() throws SendException, PacketParseException {
+        // This test verifies the option `immediateSackUnderCwndMtus`.
+        var options = defaultOptions().toBuilder()
+                .cwndMtusInitial(4)
+                .immediateSackUnderCwndMtus(2)
+                .build();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", defaultOptions());
+        connectSockets(socketA, socketZ);
+
+        assertEquals((long) options.cwndMtusInitial() * options.mtu(),
+                socketA.metrics().orElseThrow().congestionWindowBytes());
+
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(51), ByteBuffer.wrap(new byte[1])),
+                SendOptions.defaults());
+
+        // Drop the first packet, and let T3-rtx fire, which lowers cwnd.
+        var packet1 = onlyDataChunk(expectSentPacket(socketA.pollEvent()), options);
+        assertEquals(StreamKey.ordered(new StreamId(1)), packet1.data().streamKey());
+        assertFalse(packet1.immediateAck());
+
+        var now = SocketTime.zero().plus(options.rtoInitial());
+        socketA.advanceTime(now);
+        socketZ.advanceTime(now);
+        assertEquals(options.mtu(), socketA.metrics().orElseThrow().congestionWindowBytes());
+
+        // Observe that the retransmission will have the I-SACK bit set.
+        var packet2 = expectSentPacket(socketA.pollEvent());
+        socketZ.handleInput(packet2);
+        var chunk2 = onlyDataChunk(packet2, options);
+        assertEquals(StreamKey.ordered(new StreamId(1)), chunk2.data().streamKey());
+        assertTrue(chunk2.immediateAck());
+
+        // The receiver immediately SACKS. It would even without this bit set.
+        var packet3 = expectSentPacket(socketZ.pollEvent());
+        socketA.handleInput(packet3);
+        var chunks3 = SctpPacket.fromBytes(packet3, options).chunks();
+        assertEquals(1, chunks3.size());
+        assertInstanceOf(SackChunk.class, chunks3.getFirst());
+
+        // Next sent chunk will also have the I-SACK bit set, as cwnd is low.
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(53),
+                ByteBuffer.wrap(new byte[20 * options.mtu()])), SendOptions.defaults());
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(51), ByteBuffer.wrap(new byte[1])),
+                SendOptions.defaults());
+
+        var packet4 = expectSentPacket(socketA.pollEvent());
+        socketZ.handleInput(packet4);
+        var chunk4 = onlyDataChunk(packet4, options);
+        assertEquals(StreamKey.ordered(new StreamId(1)), chunk4.data().streamKey());
+        assertTrue(chunk4.immediateAck());
+
+        // The receiver would normally delay this SACK, but now it's sent directly.
+        var packet5 = expectSentPacket(socketZ.pollEvent());
+        socketA.handleInput(packet5);
+        var chunks5 = SctpPacket.fromBytes(packet5, options).chunks();
+        assertEquals(1, chunks5.size());
+        assertInstanceOf(SackChunk.class, chunks5.getFirst());
+
+        // Transfer the rest of the message.
+        exchangePackets(socketA, socketZ);
+
+        // This will grow the cwnd, as the message was large.
+        assertTrue(socketA.metrics().orElseThrow().congestionWindowBytes()
+                > (long) options.immediateSackUnderCwndMtus() * options.mtu());
+
+        // Future chunks will then not have the I-SACK bit set.
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(51), ByteBuffer.wrap(new byte[1])),
+                SendOptions.defaults());
+        var chunk6 = onlyDataChunk(expectSentPacket(socketA.pollEvent()), options);
+        assertEquals(StreamKey.ordered(new StreamId(1)), chunk6.data().streamKey());
+        assertFalse(chunk6.immediateAck());
+    }
+
+    private static DataChunk onlyDataChunk(byte[] packet, SctpOptions options) throws PacketParseException {
+        var chunks = SctpPacket.fromBytes(packet, options).chunks();
+        assertEquals(1, chunks.size());
+        return assertInstanceOf(DataChunk.class, chunks.getFirst());
     }
 }
