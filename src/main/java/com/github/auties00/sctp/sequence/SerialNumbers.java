@@ -69,4 +69,34 @@ public final class SerialNumbers {
         }
         return ((a < b && (b - a) < (1 << 15)) || (a > b && (a - b) > (1 << 15))) ? -1 : 1;
     }
+
+    /**
+     * Returns whether the unsigned 32-bit serial number {@code a} lies strictly in the forward half
+     * of the sequence space from {@code b}: after it, and less than 2^31 away. Unlike
+     * {@link #compareSerial32(int, int)}, this is false both ways for two numbers exactly 2^31
+     * apart, where RFC 1982 leaves the order undefined.
+     *
+     * @param a the serial number to test, as raw u32 bits
+     * @param b the base serial number, as raw u32 bits
+     * @return true if {@code a} is a successor of {@code b} within half of the sequence space
+     */
+    public static boolean isGreaterSerial32(int a, int b) {
+        var diff = Integer.toUnsignedLong(a - b);
+        return diff > 0 && diff < (1L << 31);
+    }
+
+    /**
+     * Returns whether the unsigned 16-bit serial number {@code a} lies strictly in the forward half
+     * of the sequence space from {@code b}: after it, and less than 2^15 away. Unlike
+     * {@link #compareSerial16(int, int)}, this is false both ways for two numbers exactly 2^15
+     * apart, where RFC 1982 leaves the order undefined.
+     *
+     * @param a the serial number to test, in the range {@code [0, 0xFFFF]}
+     * @param b the base serial number, in the range {@code [0, 0xFFFF]}
+     * @return true if {@code a} is a successor of {@code b} within half of the sequence space
+     */
+    public static boolean isGreaterSerial16(int a, int b) {
+        var diff = (a - b) & 0xFFFF;
+        return diff > 0 && diff < (1 << 15);
+    }
 }

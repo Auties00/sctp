@@ -308,8 +308,10 @@ final class InterleavedReassembly implements ReassemblyStrategy {
          *         were assembled and delivered
          */
         private int add(DataFragment data, Consumer<Message> onReassembled) {
-            if (data.mid().compareTo(nextMid) < 0) {
-                // Already delivered or skipped.
+            if (!data.mid().equals(nextMid) && !data.mid().isGreaterThan(nextMid)) {
+                // Already delivered, skipped, or ambiguously too far ahead: keeping only MIDs
+                // within half of the sequence space from the next one keeps the serial number
+                // order of the queued keys total.
                 return 0;
             }
 

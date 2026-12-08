@@ -40,6 +40,19 @@ public record MessageId(int value) implements Comparable<MessageId> {
     }
 
     /**
+     * Returns whether this MID follows {@code base} within half of the sequence space. Unlike
+     * {@link #compareTo(MessageId)}, this is false both ways for two values exactly half of the
+     * sequence space apart, whose order is undefined.
+     *
+     * @param base the MID to compare with
+     * @return true if this MID is strictly greater than {@code base} and less than half of the
+     *         sequence space away from it
+     */
+    public boolean isGreaterThan(MessageId base) {
+        return SerialNumbers.isGreaterSerial32(value, base.value);
+    }
+
+    /**
      * Compares this MID with {@code other} using serial number arithmetic, as defined in
      * <a href="https://datatracker.ietf.org/doc/html/rfc1982#section-3.2">RFC 1982</a>.
      *

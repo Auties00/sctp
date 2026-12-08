@@ -19,6 +19,7 @@ package com.github.auties00.sctp.sequence;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MessageIdTest {
@@ -47,5 +48,17 @@ class MessageIdTest {
         assertTrue(new MessageId(MAX_U32).compareTo(new MessageId(0)) < 0);
         assertTrue(new MessageId(44).compareTo(new MessageId(MAX_U32)) > 0);
         assertTrue(new MessageId(MAX_U32).compareTo(new MessageId(44)) < 0);
+    }
+
+    @Test
+    void midIsGreaterThanOnlyWithinHalfOfTheSequenceSpace() {
+        assertTrue(new MessageId(1).isGreaterThan(new MessageId(0)));
+        assertTrue(new MessageId(0).isGreaterThan(new MessageId(MAX_U32)));
+        assertTrue(new MessageId(0x7FFF_FFFF).isGreaterThan(new MessageId(0)));
+        assertFalse(new MessageId(0).isGreaterThan(new MessageId(0)));
+        assertFalse(new MessageId(0).isGreaterThan(new MessageId(1)));
+        // Exactly half of the sequence space apart: neither is greater.
+        assertFalse(new MessageId(1 << 31).isGreaterThan(new MessageId(0)));
+        assertFalse(new MessageId(0).isGreaterThan(new MessageId(1 << 31)));
     }
 }

@@ -60,6 +60,19 @@ public record StreamSequenceNumber(int value) implements Comparable<StreamSequen
     }
 
     /**
+     * Returns whether this SSN follows {@code base} within half of the sequence space. Unlike
+     * {@link #compareTo(StreamSequenceNumber)}, this is false both ways for two values exactly half of the
+     * sequence space apart, whose order is undefined.
+     *
+     * @param base the SSN to compare with
+     * @return true if this SSN is strictly greater than {@code base} and less than half of the
+     *         sequence space away from it
+     */
+    public boolean isGreaterThan(StreamSequenceNumber base) {
+        return SerialNumbers.isGreaterSerial16(value, base.value);
+    }
+
+    /**
      * Compares this SSN with {@code other} using serial number arithmetic, as defined in
      * <a href="https://datatracker.ietf.org/doc/html/rfc1982#section-3.2">RFC 1982</a>.
      *

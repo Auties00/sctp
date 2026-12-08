@@ -334,8 +334,10 @@ final class TraditionalReassembly implements ReassemblyStrategy {
          *         were assembled and delivered than were added
          */
         int add(TransmissionSequenceNumber tsn, DataFragment data, Consumer<Message> onReassembled) {
-            if (data.ssn().compareTo(nextSsn) < 0) {
-                // Already delivered or skipped.
+            if (!data.ssn().equals(nextSsn) && !data.ssn().isGreaterThan(nextSsn)) {
+                // Already delivered, skipped, or ambiguously too far ahead: keeping only SSNs
+                // within half of the sequence space from the next one keeps the serial number
+                // order of the queued keys total.
                 return 0;
             }
 

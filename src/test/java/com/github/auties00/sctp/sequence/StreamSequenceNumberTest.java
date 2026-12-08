@@ -19,6 +19,7 @@ package com.github.auties00.sctp.sequence;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StreamSequenceNumberTest {
@@ -80,5 +81,17 @@ class StreamSequenceNumberTest {
 
         ssn1 = ssn1.plus(1);
         assertEquals(ssn4, ssn1);
+    }
+
+    @Test
+    void ssnIsGreaterThanOnlyWithinHalfOfTheSequenceSpace() {
+        assertTrue(new StreamSequenceNumber(1).isGreaterThan(new StreamSequenceNumber(0)));
+        assertTrue(new StreamSequenceNumber(0).isGreaterThan(new StreamSequenceNumber(MAX_U16)));
+        assertTrue(new StreamSequenceNumber(0x7FFF).isGreaterThan(new StreamSequenceNumber(0)));
+        assertFalse(new StreamSequenceNumber(0).isGreaterThan(new StreamSequenceNumber(0)));
+        assertFalse(new StreamSequenceNumber(0).isGreaterThan(new StreamSequenceNumber(1)));
+        // Exactly half of the sequence space apart: neither is greater.
+        assertFalse(new StreamSequenceNumber(0x8000).isGreaterThan(new StreamSequenceNumber(0)));
+        assertFalse(new StreamSequenceNumber(0).isGreaterThan(new StreamSequenceNumber(0x8000)));
     }
 }

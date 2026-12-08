@@ -396,4 +396,20 @@ class InterleavedReassemblyTest {
                 new FragmentSequenceNumber(fsn), new PayloadProtocolId(53), bytes(payload),
                 isBeginning, isEnd);
     }
+
+    @Test
+    void orderedFragmentsAmbiguouslyFarAheadAreDropped() {
+        var s = new InterleavedReassembly();
+        var stream = StreamKey.ordered(new StreamId(1));
+        var messages = new ArrayList<Message>();
+
+        // Half of the MID space ahead of the next expected MID (0): its order is undefined.
+        assertEquals(0, s.add(new TransmissionSequenceNumber(1), fragment(stream, 1 << 31, 0, "a", true, false),
+                messages::add));
+        assertEquals(HandoverReadiness.READY, s.handoverReadiness());
+        // One less is still ahead, and is queued.
+        assertEquals(fragments(1), s.add(new TransmissionSequenceNumber(2),
+                fragment(stream, 0x7FFF_FFFF, 0, "a", true, false), messages::add));
+        assertTrue(messages.isEmpty());
+    }
 }
