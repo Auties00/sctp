@@ -28,7 +28,6 @@ import com.github.auties00.sctp.transmit.DataToSend;
 import com.github.auties00.sctp.transmit.MessageRef;
 import com.github.auties00.sctp.transmit.SendQueue;
 
-import java.time.Duration;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
@@ -368,22 +367,7 @@ final class Association {
                         builder.add(tcb.dataTracker().createSelectiveAck(
                                 tcb.reassemblyQueue().remainingBytes()));
                     }
-                    if (now.compareTo(tcb.limitForwardTsnUntil()) >= 0
-                            && tcb.retransmissionQueue().shouldSendForwardTsn(now)) {
-                        builder.add(tcb.retransmissionQueue()
-                                .createForwardTsn(builder.bytesRemaining()));
-                        // From <https://datatracker.ietf.org/doc/html/rfc3758#section-3.5>:
-                        //
-                        //   IMPLEMENTATION NOTE: An implementation may wish to limit the number of
-                        //   duplicate FORWARD TSN chunks it sends by [...] waiting a full RTT
-                        //   before sending a duplicate FORWARD TSN. [...] Any delay applied to the
-                        //   sending of FORWARD TSN chunk SHOULD NOT exceed 200ms and MUST NOT
-                        //   exceed 500ms.
-                        var cap = Duration.ofMillis(200);
-                        var srtt = tcb.rto().srtt();
-                        tcb.setLimitForwardTsnUntil(
-                                now.plus(cap.compareTo(srtt) <= 0 ? cap : srtt)); // min
-                    }
+                    tcb.maybeAddForwardTsn(now, builder);
 
                     // A request lists no more streams than fit in this packet, since it and its
                     // retransmissions must not exceed the MTU; the streams left out wait for the

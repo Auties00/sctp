@@ -22,14 +22,18 @@ import com.github.auties00.sctp.StreamId;
 import com.github.auties00.sctp.exception.SendException;
 import com.github.auties00.sctp.association.SendOptions;
 import com.github.auties00.sctp.timer.SocketTime;
+import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.packet.PacketParseException;
 import com.github.auties00.sctp.packet.SctpPacket;
 import com.github.auties00.sctp.packet.chunk.AbortChunk;
+import com.github.auties00.sctp.packet.chunk.Chunk;
 import com.github.auties00.sctp.packet.chunk.DataChunk;
+import com.github.auties00.sctp.packet.chunk.ForwardTsnChunk;
 import com.github.auties00.sctp.packet.chunk.SackChunk;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.time.Duration;
 
 import static com.github.auties00.sctp.support.EventAssertions.expectNoEvent;
 import static com.github.auties00.sctp.support.EventAssertions.expectOnAborted;
@@ -423,5 +427,91 @@ class RetransmissionReliabilityTest {
 
         assertEquals(new PayloadProtocolId(52), socketZ.nextMessage().orElseThrow().payloadProtocol());
         assertTrue(socketZ.nextMessage().isEmpty());
+    }
+
+    /**
+     * Sends a 10-byte message with no retransmissions and returns the packet carrying it.
+     */
+    private static byte[] sendUnreliable(Socket socketA, int ppid) throws SendException {
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(ppid), ByteBuffer.wrap(new byte[10])),
+                SendOptions.builder().maxRetransmissions(0).build());
+        return expectSentPacket(socketA.pollEvent());
+    }
+
+    private static void deliverAndSack(Socket socketA, Socket socketZ, byte[] packet) {
+        socketZ.handleInput(packet);
+        socketA.handleInput(expectSentPacket(socketZ.pollEvent()));
+    }
+
+    private static TransmissionSequenceNumber dataChunkTsn(byte[] packet, SctpOptions options)
+            throws PacketParseException {
+        var chunks = SctpPacket.fromBytes(packet, options).chunks();
+        assertEquals(1, chunks.size());
+        return assertInstanceOf(DataChunk.class, chunks.getFirst()).tsn();
+    }
+
+    private static TransmissionSequenceNumber forwardTsnNewCumulativeTsn(Chunk chunk) {
+        return assertInstanceOf(ForwardTsnChunk.class, chunk).newCumulativeTsn();
+    }
+
+    @Test
+    void onlyRateLimitsDuplicateForwardTsn() throws SendException, PacketParseException {
+        // The library defaults, so that T3-rtx does not expire within the test.
+        var options = SctpOptions.builder()
+                .defaultStreamBufferedAmountLowThreshold(1_800_000)
+                .build();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", options);
+        connectSockets(socketA, socketZ);
+
+        // The first message is lost. Three following messages are delivered, and the SACKs
+        // generated for them will mark the first one as lost and abandoned.
+        var lostTsn1 = dataChunkTsn(sendUnreliable(socketA, 51), options);
+        var packet52 = sendUnreliable(socketA, 52);
+        var packet53 = sendUnreliable(socketA, 53);
+        var packet54 = sendUnreliable(socketA, 54);
+
+        // Let some time pass, so that a non-zero RTT is measured.
+        var now = SocketTime.zero().plus(Duration.ofMillis(50));
+        socketA.advanceTime(now);
+        socketZ.advanceTime(now);
+        deliverAndSack(socketA, socketZ, packet52);
+        deliverAndSack(socketA, socketZ, packet53);
+        deliverAndSack(socketA, socketZ, packet54);
+
+        var forwardTsn1 = expectSentPacket(socketA.pollEvent());
+        var chunks = SctpPacket.fromBytes(forwardTsn1, options).chunks();
+        assertEquals(1, chunks.size());
+        assertEquals(lostTsn1, forwardTsnNewCumulativeTsn(chunks.getFirst()));
+        socketZ.handleInput(forwardTsn1);
+        expectNoEvent(socketA.pollEvent());
+        expectNoEvent(socketZ.pollEvent());
+
+        // Without advancing time (i.e. within the FORWARD-TSN rate limiting interval), lose
+        // another message. The FORWARD-TSN for it advances the cumulative TSN, so it must be sent
+        // immediately.
+        var lostTsn2 = dataChunkTsn(sendUnreliable(socketA, 55), options);
+        for (var ppid = 56; ppid <= 58; ppid++) {
+            deliverAndSack(socketA, socketZ, sendUnreliable(socketA, ppid));
+        }
+
+        var forwardTsn2 = expectSentPacket(socketA.pollEvent());
+        chunks = SctpPacket.fromBytes(forwardTsn2, options).chunks();
+        assertEquals(1, chunks.size());
+        assertEquals(lostTsn2, forwardTsnNewCumulativeTsn(chunks.getFirst()));
+
+        // That FORWARD-TSN was lost. A duplicate is not sent until the rate limiting interval has
+        // passed.
+        deliverAndSack(socketA, socketZ, sendUnreliable(socketA, 59));
+        expectNoEvent(socketA.pollEvent());
+
+        now = now.plus(Duration.ofMillis(200));
+        socketA.advanceTime(now);
+        socketZ.advanceTime(now);
+        chunks = SctpPacket.fromBytes(sendUnreliable(socketA, 60), options).chunks();
+        assertEquals(2, chunks.size());
+        assertEquals(lostTsn2, forwardTsnNewCumulativeTsn(chunks.get(0)));
+        assertEquals(new PayloadProtocolId(60),
+                assertInstanceOf(DataChunk.class, chunks.get(1)).data().ppid());
     }
 }
