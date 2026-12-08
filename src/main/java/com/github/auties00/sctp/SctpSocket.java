@@ -1366,7 +1366,7 @@ public final class SctpSocket implements AutoCloseable {
         /**
          * Wakes every thread blocked in this socket's
          * {@link #awaitBufferedAmount(int, Duration, BooleanSupplier)} or
-         * {@link SendRequest#trySend(ByteBuffer, Duration, BooleanSupplier)}, so each evaluates its
+         * {@link SctpSocket.SendRequest#trySend(ByteBuffer, Duration, BooleanSupplier)}, so each evaluates its
          * cancellation condition again; a thread whose condition still returns {@code false}
          * keeps waiting. Never blocks for longer than it takes to acquire the socket's lock.
          */
