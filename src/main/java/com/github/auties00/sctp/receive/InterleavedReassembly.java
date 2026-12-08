@@ -208,6 +208,45 @@ final class InterleavedReassembly implements ReassemblyStrategy {
     }
 
     /**
+     * The reassembly key of a fragment of an unordered stream, ordered by MID then FSN as plain
+     * unsigned integers.
+     *
+     * <p>Unordered streams have no delivery window: they accept fragments of any MID, so their
+     * live keys are not confined to half of the sequence space, where serial number order is
+     * transitive. Two MIDs exactly 2^31 apart would each compare greater than the other, which
+     * corrupts the sorted map of the {@link IntervalList}. The MID of an unordered message only
+     * groups its fragments, and the relative order of different messages is irrelevant, so the
+     * plain integer order, which is total, is used instead.
+     *
+     * @param mid the message identifier; the primary sort key
+     * @param fsn the fragment sequence number; the secondary sort key
+     */
+    record UnorderedInterleavedKey(MessageId mid, FragmentSequenceNumber fsn)
+            implements ReassemblyKey<UnorderedInterleavedKey> {
+        @Override
+        public UnorderedInterleavedKey next() {
+            return new UnorderedInterleavedKey(mid, fsn.plus(1));
+        }
+
+        /**
+         * Compares this key with {@code other}: by MID first, then by FSN, both as unsigned
+         * integers.
+         *
+         * @param other the key to compare with
+         * @return a negative value, zero or a positive value if this key is less than, equal to
+         *         or greater than {@code other}
+         */
+        @Override
+        public int compareTo(UnorderedInterleavedKey other) {
+            var midComparison = Integer.compareUnsigned(mid.value(), other.mid.value());
+            if (midComparison != 0) {
+                return midComparison;
+            }
+            return Integer.compareUnsigned(fsn.value(), other.fsn.value());
+        }
+    }
+
+    /**
      * The state of the ordered half of an incoming stream, whose messages must be delivered in
      * MID order.
      */
@@ -297,7 +336,7 @@ final class InterleavedReassembly implements ReassemblyStrategy {
      */
     private final class UnorderedStream {
         private final StreamId streamId;
-        private final IntervalList<InterleavedKey> intervals;
+        private final IntervalList<UnorderedInterleavedKey> intervals;
 
         private UnorderedStream(StreamId streamId) {
             this.streamId = streamId;
@@ -320,7 +359,7 @@ final class InterleavedReassembly implements ReassemblyStrategy {
                 return 0;
             }
 
-            var key = new InterleavedKey(data.mid(), data.fsn());
+            var key = new UnorderedInterleavedKey(data.mid(), data.fsn());
             var queuedBytes = ReassemblyQueue.charge(data.payloadLength());
             var added = intervals.add(key, data);
 

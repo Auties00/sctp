@@ -26,8 +26,9 @@ import java.util.function.Predicate;
  * <p>The intervals are kept in a map keyed by their start, so adding a chunk anywhere and taking
  * the first interval cost logarithmic time: a peer may leave tens of thousands of incomplete
  * intervals within the accepted TSN window, and a sorted list would shift all of them on every
- * insertion and every removal of its head. The keys compare in serial number order, which is a
- * total order while the live keys stay within half of the sequence space.
+ * insertion and every removal of its head. The keys must compare in a total order: serial number
+ * order is one only while the live keys stay within half of the sequence space, so a list whose
+ * keys are not confined to such a window uses a key with a plain integer order.
  *
  * @param <K> the key type defining ordering and adjacency of fragments
  */
