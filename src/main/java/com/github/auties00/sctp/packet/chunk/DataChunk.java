@@ -50,8 +50,13 @@ import com.github.auties00.sctp.packet.DataFragment;
  *
  * @param tsn  the transmission sequence number
  * @param data the carried data (stream key, sequence numbers, ppid, payload and fragment flags)
+ * @param immediateAck whether the I (Immediate SACK) bit is set, asking the receiver not to
+ *                     delay the SACK for the packet carrying the chunk (RFC 7053, part of
+ *                     <a href="https://datatracker.ietf.org/doc/html/rfc9260#section-3.3.1">RFC
+ *                     9260, section 3.3.1</a>)
  */
-public record DataChunk(TransmissionSequenceNumber tsn, DataFragment data) implements Chunk {
+public record DataChunk(TransmissionSequenceNumber tsn, DataFragment data, boolean immediateAck)
+        implements Chunk {
     /**
      * The chunk type of this chunk.
      */
@@ -66,6 +71,17 @@ public record DataChunk(TransmissionSequenceNumber tsn, DataFragment data) imple
     private static final int FLAGS_BIT_END = 0;
     private static final int FLAGS_BIT_BEGINNING = 1;
     private static final int FLAGS_BIT_UNORDERED = 2;
+    private static final int FLAGS_BIT_IMMEDIATE_ACK = 3;
+
+    /**
+     * Creates a chunk without the I (Immediate SACK) bit.
+     *
+     * @param tsn  the transmission sequence number
+     * @param data the carried data
+     */
+    public DataChunk(TransmissionSequenceNumber tsn, DataFragment data) {
+        this(tsn, data, false);
+    }
 
     /**
      * Parses a raw chunk into a DATA chunk.
@@ -104,7 +120,9 @@ public record DataChunk(TransmissionSequenceNumber tsn, DataFragment data) imple
                 (raw.flags() & (1 << FLAGS_BIT_BEGINNING)) != 0,
                 (raw.flags() & (1 << FLAGS_BIT_END)) != 0);
 
-        return new DataChunk(tsn, data);
+        var immediateAck = (raw.flags() & (1 << FLAGS_BIT_IMMEDIATE_ACK)) != 0;
+
+        return new DataChunk(tsn, data, immediateAck);
     }
 
     @Override
@@ -118,6 +136,9 @@ public record DataChunk(TransmissionSequenceNumber tsn, DataFragment data) imple
         }
         if (data.streamKey().isUnordered()) {
             flags |= 1 << FLAGS_BIT_UNORDERED;
+        }
+        if (immediateAck) {
+            flags |= 1 << FLAGS_BIT_IMMEDIATE_ACK;
         }
         var valueOffset = Chunk.writeChunkHeader(TYPE, flags, valueSize(), output, offset);
         Wire.writeU32(output, valueOffset, tsn.value());

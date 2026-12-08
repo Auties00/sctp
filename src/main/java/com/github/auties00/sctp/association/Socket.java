@@ -517,10 +517,10 @@ public final class Socket implements AutoCloseable {
         for (int index = 0, count = received.size(); index < count; index++) {
             var chunk = received.get(index);
             switch (chunk) {
-                case DataChunk(TransmissionSequenceNumber tsn, DataFragment data) ->
-                        association.dataHandler.handleData(now, tsn, data);
-                case IDataChunk(TransmissionSequenceNumber tsn, DataFragment data) ->
-                        association.dataHandler.handleData(now, tsn, data);
+                case DataChunk(TransmissionSequenceNumber tsn, DataFragment data, boolean immediateAck) ->
+                        association.dataHandler.handleData(now, tsn, data, immediateAck);
+                case IDataChunk(TransmissionSequenceNumber tsn, DataFragment data, boolean immediateAck) ->
+                        association.dataHandler.handleData(now, tsn, data, immediateAck);
                 case InitChunk c -> association.connectHandler.handleInit(c);
                 case InitAckChunk c -> association.connectHandler.handleInitAck(now, c);
                 case SackChunk c -> association.dataHandler.handleSack(now, c);

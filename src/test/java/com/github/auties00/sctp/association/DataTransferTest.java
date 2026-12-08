@@ -26,6 +26,7 @@ import com.github.auties00.sctp.packet.PacketParseException;
 import com.github.auties00.sctp.packet.SctpPacket;
 import com.github.auties00.sctp.packet.cause.ErrorCause;
 import com.github.auties00.sctp.packet.cause.UnrecognizedChunkErrorCause;
+import com.github.auties00.sctp.packet.chunk.DataChunk;
 import com.github.auties00.sctp.packet.chunk.ErrorChunk;
 import com.github.auties00.sctp.packet.chunk.SackChunk;
 import com.github.auties00.sctp.packet.chunk.UnknownChunk;
@@ -46,6 +47,8 @@ import static com.github.auties00.sctp.support.SocketTestHarness.exchangePackets
 import static com.github.auties00.sctp.support.SocketTestHarness.toArray;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -227,5 +230,39 @@ class DataTransferTest {
         packet = expectSentPacket(socketZ.pollEvent());
         parsed = SctpPacket.fromBytes(packet, options);
         assertTrue(parsed.chunks().stream().anyMatch(c -> c instanceof SackChunk));
+    }
+
+    @Test
+    void sendsImmediateSackWhenIBitIsSet() throws SendException, PacketParseException {
+        var options = defaultOptions();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", options);
+        connectSockets(socketA, socketZ);
+
+        // First DATA chunk triggers an immediate SACK.
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(51), ByteBuffer.wrap(bytes("hello"))),
+                SendOptions.defaults());
+        socketZ.handleInput(expectSentPacket(socketA.pollEvent()));
+        var sack1 = expectSentPacket(socketZ.pollEvent());
+        assertInstanceOf(SackChunk.class, SctpPacket.fromBytes(sack1, options).chunks().getFirst());
+        socketA.handleInput(sack1);
+
+        // Second DATA chunk would normally delay the SACK, but setting the I bit triggers an
+        // immediate SACK.
+        socketA.send(new Message(new StreamId(1), new PayloadProtocolId(51), ByteBuffer.wrap(bytes("world"))),
+                SendOptions.defaults());
+        var packet2 = SctpPacket.fromBytes(expectSentPacket(socketA.pollEvent()), options);
+        var dataChunk = assertInstanceOf(DataChunk.class, packet2.chunks().getFirst());
+        assertFalse(dataChunk.immediateAck());
+
+        var packet2WithIBit = SctpPacket.builder(
+                        socketZ.verificationTag(), options.localPort(), options.remotePort(), options.mtu())
+                .add(new DataChunk(dataChunk.tsn(), dataChunk.data(), true))
+                .build();
+
+        socketZ.handleInput(packet2WithIBit);
+        var sack2 = expectSentPacket(socketZ.pollEvent());
+        assertInstanceOf(SackChunk.class, SctpPacket.fromBytes(sack2, options).chunks().getFirst());
+        assertEquals(SocketTime.infiniteFuture(), socketZ.pollTimeout());
     }
 }
