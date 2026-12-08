@@ -405,6 +405,67 @@ class StreamResetHandlerTest {
     }
 
     @Test
+    void resetAllStreamsDeferred() {
+        // Per RFC 6525 Section 4.1 / 5.2.2 (E3), an empty list of stream numbers in an Outgoing
+        // SSN Reset Request parameter indicates that all streams shall be reset.
+        var myInitialTsn = new TransmissionSequenceNumber(0);
+        var peerInitialTsn = new TransmissionSequenceNumber(10);
+        var t = createTestObjects(myInitialTsn, peerInitialTsn);
+        var seq1 = new DataSequencer(new StreamId(1));
+
+        // TSN 10 (SSN 0) is received and delivered, advancing stream 1's expected SSN to 1.
+        var tcb = t.association().tcb();
+        tcb.dataTracker().observe(SocketTime.zero(), new TransmissionSequenceNumber(10), false);
+        tcb.reassemblyQueue().add(new TransmissionSequenceNumber(10), seq1.ordered(bytes("1111"), "BE"));
+        assertArrayEquals(bytes("1111"), toArray(tcb.reassemblyQueue().nextMessage().payload()));
+
+        // TSN 11 (SSN 1) is sent before the reset, but delayed in the network.
+        var delayedTsn11 = seq1.ordered(bytes("2222"), "BE");
+
+        // A reset request for all streams with "last assigned TSN=11": as TSN 11 has not arrived
+        // yet, this enters deferred reset processing.
+        t.handler().handleReconfig(
+                SocketTime.zero(),
+                new ReConfigChunk(List.of(new OutgoingSsnResetRequestParameter(
+                        10, 3, new TransmissionSequenceNumber(11), List.of()))));
+        var response = expectSentReconfigResponse(t.events(), t.association().options);
+        assertEquals(ReconfigurationResponseParameter.Result.IN_PROGRESS, response.result());
+
+        // The post-reset message TSN 12 (SSN 0) arrives before TSN 11; as its TSN is beyond 11,
+        // it is deferred until the stream reset is performed.
+        var seq1PostReset = new DataSequencer(new StreamId(1));
+        tcb = t.association().tcb();
+        tcb.dataTracker().observe(SocketTime.zero(), new TransmissionSequenceNumber(12), false);
+        tcb.reassemblyQueue().add(new TransmissionSequenceNumber(12), seq1PostReset.ordered(bytes("1-new"), "BE"));
+        assertNull(tcb.reassemblyQueue().nextMessage());
+
+        // The delayed pre-reset TSN 11 (SSN 1) arrives and is delivered.
+        tcb.dataTracker().observe(SocketTime.zero(), new TransmissionSequenceNumber(11), false);
+        tcb.reassemblyQueue().add(new TransmissionSequenceNumber(11), delayedTsn11);
+        assertArrayEquals(bytes("2222"), toArray(tcb.reassemblyQueue().nextMessage().payload()));
+
+        // Drains any SACK events emitted earlier.
+        while (t.events().nextEvent() != null) {
+            // Nothing to check.
+        }
+
+        // The peer retransmits the reset request now that TSN 11 has been received.
+        t.handler().handleReconfig(
+                SocketTime.zero(),
+                new ReConfigChunk(List.of(new OutgoingSsnResetRequestParameter(
+                        10, 3, new TransmissionSequenceNumber(11), List.of()))));
+
+        expectIncomingStreamResetEvent(t.events(), List.of());
+        response = expectSentReconfigResponse(t.events(), t.association().options);
+        assertEquals(ReconfigurationResponseParameter.Result.SUCCESS_PERFORMED, response.result());
+
+        // The deferred post-reset message (TSN 12, SSN 0) is now reassembled and delivered.
+        tcb = t.association().tcb();
+        assertArrayEquals(bytes("1-new"), toArray(tcb.reassemblyQueue().nextMessage().payload()));
+        assertNull(tcb.reassemblyQueue().nextMessage());
+    }
+
+    @Test
     void resetStreamsDefersForwardTsn() {
         // This test verifies that FORWARD-TSNs are deferred if they want to move
         // the cumulative ack TSN point past sender's last assigned TSN.
