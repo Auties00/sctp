@@ -476,11 +476,13 @@ final class StreamScheduler {
          * Calculates the virtual time cost of sending {@code bytes} given the stream's weight: in
          * proportion to the bytes when interleaved, and one fixed cost per chunk otherwise, so
          * streams of equal weight are scheduled round-robin whatever the sizes of their
-         * messages.
+         * messages. The virtual time saturates at {@link Long#MAX_VALUE} instead of wrapping to
+         * a negative value, which would schedule the stream ahead of every other one.
          */
         long calculateVt(int bytes) {
             var units = interleaved ? bytes * 1_000_000L : NON_INTERLEAVED_CHUNK_COST;
-            return virtualStartTime + units / Math.max(weight, 1);
+            var vt = virtualStartTime + units / Math.max(weight, 1);
+            return vt < virtualStartTime ? Long.MAX_VALUE : vt; // saturating add of non-negatives
         }
 
         /**

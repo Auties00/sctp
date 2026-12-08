@@ -31,4 +31,11 @@ class SctpPacketBuilderLimitTest {
         assertThrows(IllegalArgumentException.class, () -> builder.add(new UnknownChunk(0xC9, 0, new byte[0])));
         assertEquals(100, builder.build().length);
     }
+
+    @Test
+    void maximumSizeBelowTheCommonHeaderLeavesNoRoom() {
+        var builder = SctpPacket.builder(1, 5000, 5000, 8);
+        assertEquals(0, builder.bytesRemaining());
+        assertFalse(builder.fits(new UnknownChunk(0xC9, 0, new byte[0])));
+    }
 }
