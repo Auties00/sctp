@@ -47,8 +47,8 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 /**
  * A peer that sends a chunk the negotiated capabilities do not allow (DATA or I-DATA, FORWARD-TSN
- * or I-FORWARD-TSN, not matching message interleaving) gets its association aborted with a
- * Protocol Violation. Ported from {@code socket/socket_tests.rs}.
+ * or I-FORWARD-TSN, not matching message interleaving, or FORWARD-TSN without partial
+ * reliability) gets its association aborted with a Protocol Violation. Ported from {@code socket/socket_tests.rs}.
  */
 class NegotiatedChunkTypesTest {
     private static DataFragment fragment() {
@@ -120,5 +120,32 @@ class NegotiatedChunkTypesTest {
         sendChunk(socketA, options, new ForwardTsnChunk(new TransmissionSequenceNumber(10), List.of()));
 
         assertAbortedWithProtocolViolation(socketA, options);
+    }
+
+    @Test
+    void handleForwardTsnWithoutPartialReliabilityAborts() throws Exception {
+        var optionsA = defaultOptions().toBuilder().enablePartialReliability(false).build();
+        var socketA = createSocket("A", optionsA);
+        var socketZ = createSocket("Z", defaultOptions());
+        connectSockets(socketA, socketZ);
+
+        sendChunk(socketA, optionsA, new ForwardTsnChunk(new TransmissionSequenceNumber(10), List.of()));
+
+        assertAbortedWithProtocolViolation(socketA, optionsA);
+    }
+
+    @Test
+    void handleIForwardTsnWithoutPartialReliabilityAborts() throws Exception {
+        var optionsA = defaultOptions().toBuilder()
+                .enablePartialReliability(false)
+                .enableMessageInterleaving(true)
+                .build();
+        var socketA = createSocket("A", optionsA);
+        var socketZ = createSocket("Z", defaultOptions().toBuilder().enableMessageInterleaving(true).build());
+        connectSockets(socketA, socketZ);
+
+        sendChunk(socketA, optionsA, new IForwardTsnChunk(new TransmissionSequenceNumber(10), List.of()));
+
+        assertAbortedWithProtocolViolation(socketA, optionsA);
     }
 }

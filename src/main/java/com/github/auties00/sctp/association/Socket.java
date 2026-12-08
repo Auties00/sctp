@@ -563,7 +563,8 @@ public final class Socket implements AutoCloseable {
      * association with a Protocol Violation error cause and {@link ErrorKind#PROTOCOL_VIOLATION}
      * if it is not: DATA and FORWARD-TSN chunks are not allowed once message interleaving is
      * negotiated, and I-DATA and I-FORWARD-TSN chunks are allowed only then (RFC 8260 sections 2
-     * and 2.3.1). Without an association every chunk passes.
+     * and 2.3.1); FORWARD-TSN and I-FORWARD-TSN chunks are allowed only when partial reliability
+     * is negotiated (RFC 3758 section 3.3.1). Without an association every chunk passes.
      *
      * @param chunk the received chunk
      * @return true if the chunk may be handled, false if the association was aborted
@@ -574,11 +575,14 @@ public final class Socket implements AutoCloseable {
             return true;
         }
         var interleaving = tcb.capabilities().messageInterleaving();
+        var partialReliability = tcb.capabilities().partialReliability();
         var reason = switch (chunk) {
             case DataChunk _, ForwardTsnChunk _ when interleaving ->
                     "DATA/FORWARD-TSN chunk received when message interleaving is negotiated";
             case IDataChunk _, IForwardTsnChunk _ when !interleaving ->
                     "I-DATA/I-FORWARD-TSN chunk received when message interleaving is not negotiated";
+            case ForwardTsnChunk _, IForwardTsnChunk _ when !partialReliability ->
+                    "FORWARD-TSN/I-FORWARD-TSN chunk received when partial reliability is not negotiated";
             default -> null;
         };
         if (reason == null) {
