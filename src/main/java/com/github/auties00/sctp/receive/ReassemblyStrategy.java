@@ -81,9 +81,13 @@ interface ReassemblyStrategy {
      * or all streams (when the list is empty) to be reset, that is, to have their next SSN or Message ID
      * to be zero.
      *
+     * <p>The unassembled fragments of the reset streams are discarded, as their sequence numbers
+     * no longer identify the messages the sender will send next.
+     *
      * @param streams the streams to reset, or an empty list to reset all streams
+     * @return the number of bytes removed from the queue as a result of this operation
      */
-    void resetStreams(List<StreamId> streams);
+    int resetStreams(List<StreamId> streams);
 
     /**
      * Returns whether these streams block the socket from being handed over, as a bitmask of

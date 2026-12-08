@@ -113,20 +113,22 @@ final class InterleavedReassembly implements ReassemblyStrategy {
     }
 
     @Override
-    public void resetStreams(List<StreamId> streams) {
+    public int resetStreams(List<StreamId> streams) {
+        var releasedBytes = 0;
         if (streams.isEmpty()) {
             for (var stream : ordered.values()) {
-                stream.nextMid = new MessageId(0);
+                releasedBytes += stream.reset();
             }
         } else {
             for (var streamId : streams) {
                 var stream = ordered.get(streamId);
                 if (stream != null) {
-                    stream.nextMid = new MessageId(0);
+                    releasedBytes += stream.reset();
                 }
             }
         }
         // Unordered streams don't need reset as they don't block on MID.
+        return releasedBytes;
     }
 
     @Override
@@ -211,13 +213,25 @@ final class InterleavedReassembly implements ReassemblyStrategy {
      */
     private final class OrderedStream {
         private final StreamId streamId;
-        private final IntervalList<InterleavedKey> intervals;
+        private IntervalList<InterleavedKey> intervals;
         private MessageId nextMid;
 
         private OrderedStream(StreamId streamId, MessageId nextMid) {
             this.streamId = streamId;
             this.intervals = new IntervalList<>(maxMessageSize);
             this.nextMid = nextMid;
+        }
+
+        /**
+         * Resets this stream to expect MID zero next, discarding all unassembled fragments.
+         *
+         * @return the queue charge of the discarded fragments
+         */
+        private int reset() {
+            var releasedBytes = intervals.totalCharge();
+            nextMid = new MessageId(0);
+            intervals = new IntervalList<>(maxMessageSize);
+            return releasedBytes;
         }
 
         /**

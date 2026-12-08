@@ -544,6 +544,101 @@ class ReassemblyQueueTest {
     }
 
     @Test
+    void traditionalResetStreamsClearsQueuedBytes() {
+        var q = makeTraditionalQueue();
+        var seq = new DataSequencer(new StreamId(1));
+
+        q.add(new TransmissionSequenceNumber(10), seq.ordered(bytes("abc"), "B"));
+        assertEquals(small(1), q.queuedBytes());
+
+        q.resetStreamsAndLeaveDeferredReset(List.of(new StreamId(1)));
+
+        assertEquals(0, q.queuedBytes());
+    }
+
+    @Test
+    void interleavedResetStreamsClearsQueuedBytes() {
+        var q = makeInterleavedQueue();
+        var seq = new DataSequencer(new StreamId(1));
+
+        q.add(new TransmissionSequenceNumber(10), seq.ordered(bytes("abc"), "B"));
+        assertEquals(small(1), q.queuedBytes());
+
+        q.resetStreamsAndLeaveDeferredReset(List.of(new StreamId(1)));
+
+        assertEquals(0, q.queuedBytes());
+    }
+
+    @Test
+    void resetOfAllStreamsClearsQueuedBytes() {
+        for (var interleaved : new boolean[]{false, true}) {
+            var q = new ReassemblyQueue(MAX_SIZE * 10, interleaved);
+            var seq1 = new DataSequencer(new StreamId(1));
+            var seq2 = new DataSequencer(new StreamId(2));
+
+            q.add(new TransmissionSequenceNumber(10), seq1.ordered(bytes("abc"), "B"));
+            q.add(new TransmissionSequenceNumber(11), seq2.ordered(bytes(".".repeat(300)), "B"));
+            assertEquals(small(1) + 300, q.queuedBytes(), "interleaved=" + interleaved);
+
+            q.resetStreamsAndLeaveDeferredReset(List.of());
+
+            assertEquals(0, q.queuedBytes(), "interleaved=" + interleaved);
+            assertEquals(HandoverReadiness.READY, q.handoverReadiness(), "interleaved=" + interleaved);
+        }
+    }
+
+    @Test
+    void interleavedResetStreamsDiscardsUnassembledFragments() {
+        var q = makeInterleavedQueue();
+        var stream = new StreamId(1);
+
+        // MID 0, FSN 0: the first fragment of a message the reset abandons.
+        q.add(new TransmissionSequenceNumber(10), new DataFragment(StreamKey.ordered(stream),
+                new StreamSequenceNumber(0), new MessageId(0), new FragmentSequenceNumber(0),
+                new PayloadProtocolId(53), bytes("abc"), true, false));
+        q.resetStreamsAndLeaveDeferredReset(List.of(stream));
+        assertEquals(0, q.queuedBytes());
+
+        // After the reset, MID 0 names a new message; its last fragment must not complete the
+        // abandoned one.
+        q.add(new TransmissionSequenceNumber(11), new DataFragment(StreamKey.ordered(stream),
+                new StreamSequenceNumber(0), new MessageId(0), new FragmentSequenceNumber(1),
+                new PayloadProtocolId(53), bytes("def"), false, true));
+        assertEquals(0, q.messagesReadyCount());
+        assertEquals(small(1), q.queuedBytes());
+    }
+
+    @Test
+    void watermarkStraddlingDoesNotUnderflow() {
+        // The watermark will be 90 bytes.
+        var q = new ReassemblyQueue(100, false);
+        var seq = new DataSequencer(new StreamId(1));
+
+        // Adds a fragment that is larger than the watermark.
+        q.add(new TransmissionSequenceNumber(10), seq.ordered(bytes("a".repeat(95)), "B"));
+
+        assertTrue(q.queuedBytes() >= 95);
+        assertTrue(q.isAboveWatermark());
+        assertEquals(0, q.remainingBytes());
+    }
+
+    @Test
+    void deferredResetDoesNotDoubleCountBytes() {
+        var q = makeTraditionalQueue();
+        var seq = new DataSequencer(new StreamId(1));
+
+        q.enterDeferredReset(new TransmissionSequenceNumber(10), List.of(new StreamId(1)));
+
+        // A deferred fragment of a message that is not complete.
+        q.add(new TransmissionSequenceNumber(11), seq.ordered(bytes("abc"), "B"));
+        assertEquals(small(1), q.queuedBytes());
+
+        // Replaying it buffers it in its stream, without counting it twice.
+        q.resetStreamsAndLeaveDeferredReset(List.of(new StreamId(1)));
+        assertEquals(small(1), q.queuedBytes());
+    }
+
+    @Test
     void oneByteDataFragmentsFillTheQueueNearItsSize() throws ChunkParseException {
         assertOneByteFragmentsFillTheQueueNearItsSize(false);
     }

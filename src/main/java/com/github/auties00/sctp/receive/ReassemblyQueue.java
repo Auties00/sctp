@@ -583,7 +583,7 @@ public final class ReassemblyQueue {
      * @param streams the streams to reset, or an empty list to reset all streams
      */
     public void resetStreamsAndLeaveDeferredReset(List<StreamId> streams) {
-        this.streams.resetStreams(streams);
+        queuedBytes -= this.streams.resetStreams(streams);
         // The field is cleared BEFORE replaying, so that the replayed operations are not deferred
         // again.
         var deferred = deferredResetStreams;

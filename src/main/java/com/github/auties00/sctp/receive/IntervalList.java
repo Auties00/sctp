@@ -61,6 +61,20 @@ final class IntervalList<K extends ReassemblyKey<K>> {
     }
 
     /**
+     * Returns what the fragments of every interval in this list are charged in the reassembly
+     * queue, the sum of {@link Interval#charge} over them.
+     *
+     * @return the queue charge of this list
+     */
+    int totalCharge() {
+        var total = 0;
+        for (var interval : intervals.values()) {
+            total += interval.charge;
+        }
+        return total;
+    }
+
+    /**
      * Returns the intervals in order. Package-private so that tests can inspect them.
      *
      * @return a snapshot of the intervals, sorted by start
