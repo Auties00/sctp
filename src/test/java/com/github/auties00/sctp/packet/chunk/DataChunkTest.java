@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -55,6 +56,7 @@ class DataChunkTest {
         assertEquals(new PayloadProtocolId(53), c.data().ppid());
         assertTrue(c.data().isBeginning());
         assertTrue(c.data().isEnd());
+        assertFalse(c.immediateAck());
         assertArrayEquals(new byte[]{0, 1, 2, 3}, c.data().payload());
     }
 
@@ -69,7 +71,7 @@ class DataChunkTest {
                 new byte[]{1, 2, 3, 4, 5},
                 false,
                 false);
-        var chunk = new DataChunk(new TransmissionSequenceNumber(123), data);
+        var chunk = new DataChunk(new TransmissionSequenceNumber(123), data, true);
         var serialized = new byte[chunk.serializedSize()];
         chunk.serializeTo(serialized, 0);
 
@@ -79,6 +81,7 @@ class DataChunkTest {
         assertEquals(new StreamSequenceNumber(789), deserialized.data().ssn());
         assertEquals(new PayloadProtocolId(9090), deserialized.data().ppid());
         assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, deserialized.data().payload());
+        assertTrue(deserialized.immediateAck());
 
         assertEquals(
                 "DATA, type=ordered::middle, tsn=123, sid=456, ssn=789, ppid=9090, length=5",

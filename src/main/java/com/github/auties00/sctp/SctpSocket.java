@@ -931,6 +931,19 @@ public final class SctpSocket implements AutoCloseable {
         }
 
         /**
+         * Sets the congestion window size, in units of the maximum transmission unit, below which
+         * sent data chunks set the I (Immediate SACK) bit of RFC 7053, so the receiver acknowledges
+         * them without delay; zero disables it (default: 10).
+         *
+         * @param maxTransmissionUnits the threshold, in packets
+         * @return this builder
+         */
+        public B immediateSackCongestionWindow(int maxTransmissionUnits) {
+            options.immediateSackUnderCwndMtus(maxTransmissionUnits);
+            return self();
+        }
+
+        /**
          * Sets the number of packets that may be sent in one burst (default: 4).
          *
          * @param maxBurst the burst limit, in packets

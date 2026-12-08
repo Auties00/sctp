@@ -137,7 +137,7 @@ class OutstandingDataTest {
         var seq = new DataSequencer(new StreamId(1));
         var tsn = insert(buf, seq.ordered(bytes("a"), "BE"));
         assertEquals(new TransmissionSequenceNumber(10), tsn);
-        var ack = buf.handleSack(new TransmissionSequenceNumber(10), List.of(), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(10), List.of(), false);
 
         assertEquals(1, ack.payloadBytesAcked);
         assertEquals(DATA_CHUNK_HEADER_SIZE + roundUpTo4(1), ack.packetBytesAcked);
@@ -161,7 +161,7 @@ class OutstandingDataTest {
         var seq = new DataSequencer(new StreamId(1));
         var tsn = insert(buf, seq.ordered(bytes("a"), "BE"));
         assertEquals(new TransmissionSequenceNumber(10), tsn);
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(), false);
 
         assertEquals(0, ack.payloadBytesAcked);
         assertEquals(0, ack.packetBytesAcked);
@@ -189,7 +189,7 @@ class OutstandingDataTest {
         insert(buf, seq.ordered(bytes("a"), "B"));
         insert(buf, seq.ordered(bytes("b"), "E"));
 
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
 
         assertEquals(1, ack.payloadBytesAcked);
         assertEquals(DATA_CHUNK_HEADER_SIZE + roundUpTo4(1), ack.packetBytesAcked);
@@ -218,9 +218,9 @@ class OutstandingDataTest {
         insert(buf, seq.ordered(bytes("a"), "B"));
         insert(buf, seq.ordered(bytes("b"), "E"));
 
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
 
         assertEquals(
                 List.of(
@@ -239,12 +239,12 @@ class OutstandingDataTest {
         insert(buf, seq.ordered(bytes("c"), ""));
         insert(buf, seq.ordered(bytes("d"), "E"));
 
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
 
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
         assertEquals(1, ack.payloadBytesAcked);
         assertEquals(DATA_CHUNK_HEADER_SIZE + roundUpTo4(1), ack.packetBytesAcked);
         assertEquals(new TransmissionSequenceNumber(13), ack.highestTsnAcked);
@@ -270,12 +270,12 @@ class OutstandingDataTest {
         insertLimitedRtx(buf, seq.ordered(bytes("c"), ""), 0);
         insertLimitedRtx(buf, seq.ordered(bytes("d"), "E"), 0);
 
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
 
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
         assertEquals(1, ack.payloadBytesAcked);
         assertEquals(DATA_CHUNK_HEADER_SIZE + roundUpTo4(1), ack.packetBytesAcked);
         assertEquals(new TransmissionSequenceNumber(13), ack.highestTsnAcked);
@@ -305,7 +305,7 @@ class OutstandingDataTest {
         }
 
         for (var i = 0; i < fragmentCount; i++) {
-            buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2 + i)), false);
+            buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2 + i)), false);
         }
     }
 
@@ -318,12 +318,12 @@ class OutstandingDataTest {
         insertLimitedRtx(buf, seq.ordered(bytes("c"), ""), 0);
         insertLimitedRtx(buf, seq.ordered(bytes("d"), ""), 0);
 
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
         assertFalse(buf.hasUnsentMessagesToDiscard());
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
         assertEquals(1, ack.payloadBytesAcked);
         assertEquals(DATA_CHUNK_HEADER_SIZE + roundUpTo4(1), ack.packetBytesAcked);
         assertEquals(new TransmissionSequenceNumber(13), ack.highestTsnAcked);
@@ -442,7 +442,7 @@ class OutstandingDataTest {
         insertLimitedRtx(buf, seq.ordered(bytes("b"), ""), 0);
         insertLimitedRtx(buf, seq.ordered(bytes("c"), "E"), 0);
 
-        buf.nackAll();
+        buf.nackAll(now());
 
         assertEquals(
                 List.of(
@@ -466,7 +466,7 @@ class OutstandingDataTest {
         for (var i = 0; i < streams; i++) {
             insertLimitedRtx(buf, new DataSequencer(new StreamId(i)).ordered(bytes("a"), "BE"), 0);
         }
-        buf.nackAll();
+        buf.nackAll(now());
         assertTrue(buf.shouldSendForwardTsn());
 
         var limited = buf.createForwardTsn(100);
@@ -481,7 +481,7 @@ class OutstandingDataTest {
         assertEquals(new TransmissionSequenceNumber(9 + streams), whole.newCumulativeTsn());
 
         // Once the peer acknowledges the limited one, the next one skips the following streams
-        buf.handleSack(limited.newCumulativeTsn(), List.of(), false);
+        buf.handleSack(now(), limited.newCumulativeTsn(), List.of(), false);
         var next = buf.createForwardTsn(100);
         assertEquals(new TransmissionSequenceNumber(9 + 200), next.newCumulativeTsn());
         assertEquals(new StreamId(100), next.skippedStreams().getFirst().streamId());
@@ -498,7 +498,7 @@ class OutstandingDataTest {
                     new MessageId(0x8000_0005 + i), new FragmentSequenceNumber(0), new PayloadProtocolId(53),
                     bytes("a"), true, true), 0);
         }
-        buf.nackAll();
+        buf.nackAll(now());
         assertTrue(buf.shouldSendForwardTsn());
 
         var forward = buf.createForwardTsn();
@@ -535,7 +535,7 @@ class OutstandingDataTest {
                         new ChunkStateEntry(new TransmissionSequenceNumber(17), ChunkState.IN_FLIGHT)),
                 buf.chunkStates());
 
-        buf.handleSack(new TransmissionSequenceNumber(12), List.of(new GapAckBlock(2, 3), new GapAckBlock(5, 5)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(12), List.of(new GapAckBlock(2, 3), new GapAckBlock(5, 5)), false);
 
         assertEquals(
                 List.of(
@@ -589,13 +589,13 @@ class OutstandingDataTest {
             insertLimitedRtx(buf, seq.ordered(bytes("a"), flags), /* maxRetransmissions */ 1);
         }
 
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
 
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
 
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
         assertTrue(ack.hasPacketLoss);
         assertTrue(buf.hasDataToBeRetransmitted());
 
@@ -603,11 +603,11 @@ class OutstandingDataTest {
         // doesn't allow it to be retransmitted yet. It does however get more SACKs indicating
         // packet loss.
 
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 5)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 5)), false);
         assertTrue(buf.hasDataToBeRetransmitted());
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 6)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 6)), false);
         assertTrue(buf.hasDataToBeRetransmitted());
-        ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 7)), false);
+        ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 7)), false);
         assertFalse(ack.hasPacketLoss);
         assertTrue(buf.hasDataToBeRetransmitted());
 
@@ -616,14 +616,64 @@ class OutstandingDataTest {
         assertEquals(List.of(new TransmissionSequenceNumber(10)), chunks.stream().map(SentChunk::tsn).toList());
         assertTrue(buf.drainChunksToRetransmit(now(), 1000).isEmpty());
 
+        // SACKs that only newly ack chunks sent before the retransmission don't count as miss
+        // indications, see `sacksPredatingRetransmissionAreNotMissIndications`. So send more data
+        // after the retransmission (TSN 21..23).
+        for (var i = 21; i <= 23; i++) {
+            insertLimitedRtx(buf, seq.ordered(bytes("a"), ""), /* maxRetransmissions */ 1);
+        }
+
         // And obviously lost, as it will get NACKed and abandoned.
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 8)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 12)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 9)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 13)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
-        ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 10)), false);
+        ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 14)), false);
         assertTrue(ack.hasPacketLoss);
         assertFalse(buf.hasDataToBeRetransmitted());
+    }
+
+    @Test
+    void sacksPredatingRetransmissionAreNotMissIndications() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, new TransmissionSequenceNumber(9));
+        var seq = new DataSequencer(new StreamId(1));
+
+        // TSN 10..30 are sent in a burst, and TSN 10 is lost.
+        for (var i = 10; i <= 30; i++) {
+            insert(buf, seq.ordered(bytes("a"), "BE"));
+        }
+
+        // The SACKs for TSN 11, 12 and 13 result in TSN 10 being fast retransmitted.
+        var cumulativeTsnAck = new TransmissionSequenceNumber(9);
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 2)), false).hasPacketLoss);
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 3)), false).hasPacketLoss);
+        assertTrue(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 4)), false).hasPacketLoss);
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                buf.drainChunksToFastRetransmit(now(), 1000).stream().map(SentChunk::tsn).toList());
+        assertFalse(buf.hasDataToBeRetransmitted());
+
+        // The receiver will continue to receive TSN 14..30, which were all sent before the
+        // retransmission of TSN 10 could have reached it. The SACKs for those still report TSN 10
+        // as missing, but they can't be used as evidence that the retransmission was lost.
+        for (var end = 5; end <= 21; end++) {
+            var ack = buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, end)), true);
+            assertFalse(ack.hasPacketLoss, "gap ack block end=" + end);
+            assertFalse(buf.hasDataToBeRetransmitted(), "gap ack block end=" + end);
+        }
+
+        // New data (TSN 31..33) is sent after the retransmission. SACKs for these are valid miss
+        // indications for the retransmitted TSN 10.
+        for (var i = 31; i <= 33; i++) {
+            insert(buf, seq.ordered(bytes("a"), "BE"));
+        }
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 22)), true).hasPacketLoss);
+        assertFalse(buf.hasDataToBeRetransmitted());
+        assertFalse(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 23)), true).hasPacketLoss);
+        assertFalse(buf.hasDataToBeRetransmitted());
+        assertTrue(buf.handleSack(now(), cumulativeTsnAck, List.of(new GapAckBlock(2, 24)), true).hasPacketLoss);
+        // It is fast retransmitted again, even though in fast recovery.
+        assertEquals(List.of(new TransmissionSequenceNumber(10)),
+                buf.drainChunksToFastRetransmit(now(), 1000).stream().map(SentChunk::tsn).toList());
     }
 
     @Test
@@ -653,10 +703,10 @@ class OutstandingDataTest {
                 noExpiry(),
                 new LifecycleId(44));
 
-        var ack = buf.handleSack(new TransmissionSequenceNumber(11), List.of(), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(11), List.of(), false);
         assertEquals(List.of(new LifecycleId(42), new LifecycleId(43)), ack.ackedLifecycleIds);
 
-        ack = buf.handleSack(new TransmissionSequenceNumber(12), List.of(), false);
+        ack = buf.handleSack(now(), new TransmissionSequenceNumber(12), List.of(), false);
         assertEquals(List.of(new LifecycleId(44)), ack.ackedLifecycleIds);
     }
 
@@ -694,13 +744,13 @@ class OutstandingDataTest {
                 noExpiry(),
                 new LifecycleId(42));
 
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
 
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
 
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
         assertTrue(ack.hasPacketLoss);
         assertTrue(ack.abandonedLifecycleIds.isEmpty());
 
@@ -708,7 +758,7 @@ class OutstandingDataTest {
         var fwd = buf.createForwardTsn();
         assertEquals(new TransmissionSequenceNumber(13), fwd.newCumulativeTsn());
 
-        ack = buf.handleSack(new TransmissionSequenceNumber(13), List.of(), false);
+        ack = buf.handleSack(now(), new TransmissionSequenceNumber(13), List.of(), false);
         assertFalse(ack.hasPacketLoss);
         assertEquals(List.of(new LifecycleId(42)), ack.abandonedLifecycleIds);
     }
@@ -756,7 +806,7 @@ class OutstandingDataTest {
                         new ChunkStateEntry(new TransmissionSequenceNumber(13), ChunkState.IN_FLIGHT)),
                 buf.chunkStates());
 
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
         assertFalse(buf.hasDataToBeRetransmitted());
 
         assertEquals(
@@ -769,7 +819,7 @@ class OutstandingDataTest {
                 buf.chunkStates());
 
         // T3-rtx triggered.
-        buf.nackAll();
+        buf.nackAll(now());
 
         assertEquals(
                 List.of(
@@ -785,7 +835,7 @@ class OutstandingDataTest {
         var fwd = buf.createForwardTsn();
         assertEquals(new TransmissionSequenceNumber(13), fwd.newCumulativeTsn());
 
-        var ack = buf.handleSack(new TransmissionSequenceNumber(13), List.of(), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(13), List.of(), false);
         assertFalse(ack.hasPacketLoss);
         assertEquals(List.of(new LifecycleId(42)), ack.abandonedLifecycleIds);
     }
@@ -824,8 +874,8 @@ class OutstandingDataTest {
         assertEquals(new TransmissionSequenceNumber(16), seq.add(buf, new StreamId(3), "g", "BE"));
 
         assertFalse(buf.shouldSendForwardTsn());
-        buf.handleSack(new TransmissionSequenceNumber(11), List.of(), false);
-        buf.nackAll();
+        buf.handleSack(now(), new TransmissionSequenceNumber(11), List.of(), false);
+        buf.nackAll(now());
 
         assertEquals(
                 List.of(
@@ -844,7 +894,7 @@ class OutstandingDataTest {
                 fwd.skippedStreams());
 
         // Ack 12, allowing a FORWARD-TSN that spans to TSN=14 to be created.
-        buf.handleSack(new TransmissionSequenceNumber(12), List.of(), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(12), List.of(), false);
         assertTrue(buf.shouldSendForwardTsn());
         fwd = buf.createForwardTsn();
         assertEquals(new TransmissionSequenceNumber(14), fwd.newCumulativeTsn());
@@ -852,7 +902,7 @@ class OutstandingDataTest {
                 fwd.skippedStreams());
 
         // Ack 13, allowing a FORWARD-TSN that spans to TSN=14 to be created.
-        buf.handleSack(new TransmissionSequenceNumber(13), List.of(), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(13), List.of(), false);
         assertTrue(buf.shouldSendForwardTsn());
         fwd = buf.createForwardTsn();
         assertEquals(new TransmissionSequenceNumber(14), fwd.newCumulativeTsn());
@@ -860,7 +910,7 @@ class OutstandingDataTest {
                 fwd.skippedStreams());
 
         // Ack 14, allowing a FORWARD-TSN that spans to TSN=15 to be created.
-        buf.handleSack(new TransmissionSequenceNumber(14), List.of(), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(14), List.of(), false);
         assertTrue(buf.shouldSendForwardTsn());
         fwd = buf.createForwardTsn();
         assertEquals(new TransmissionSequenceNumber(15), fwd.newCumulativeTsn());
@@ -868,7 +918,7 @@ class OutstandingDataTest {
                 fwd.skippedStreams());
 
         // Ack 15, nothing more will be skipped.
-        buf.handleSack(new TransmissionSequenceNumber(15), List.of(), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(15), List.of(), false);
         assertFalse(buf.shouldSendForwardTsn());
     }
 
@@ -894,7 +944,7 @@ class OutstandingDataTest {
                 new GapAckBlock(2, 2), // TSN 12
                 new GapAckBlock(4, 4), // TSN 14
                 new GapAckBlock(6, 6)); // TSN 16
-        buf.handleSack(new TransmissionSequenceNumber(10), gab1, /* isInFastRecovery= */ false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(10), gab1, /* isInFastRecovery= */ false);
 
         // SACK 2: Cumulative Ack advances to 11. Same gap blocks (12, 14, 16).
         // Endpoint is now in Fast Recovery (is_in_fast_recovery = true). Because the Cumulative
@@ -903,7 +953,7 @@ class OutstandingDataTest {
                 new GapAckBlock(1, 1), // TSN 12
                 new GapAckBlock(3, 3), // TSN 14
                 new GapAckBlock(5, 5)); // TSN 16
-        buf.handleSack(new TransmissionSequenceNumber(11), gab2, /* isInFastRecovery= */ true);
+        buf.handleSack(now(), new TransmissionSequenceNumber(11), gab2, /* isInFastRecovery= */ true);
 
         // SACK 3: Cumulative Ack advances to 12.
         // Note: TSN 12 was already acked via gap block, so this just advances the Cumulative Ack.
@@ -911,7 +961,7 @@ class OutstandingDataTest {
         var gab3 = List.of(
                 new GapAckBlock(2, 2), // TSN 14
                 new GapAckBlock(4, 4)); // TSN 16
-        buf.handleSack(new TransmissionSequenceNumber(12), gab3, /* isInFastRecovery= */ true);
+        buf.handleSack(now(), new TransmissionSequenceNumber(12), gab3, /* isInFastRecovery= */ true);
 
         assertEquals(
                 List.of(
@@ -936,9 +986,9 @@ class OutstandingDataTest {
         generator.add(buf, new StreamId(1), "e", "BE"); // TSN 14
 
         // Nack three times to trigger fast retransmit.
-        buf.handleSack(new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 2)), false);
-        buf.handleSack(new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 3)), false);
-        buf.handleSack(new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 4)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 2)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 3)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 4)), false);
         assertTrue(buf.hasDataToBeRetransmitted());
 
         assertEquals(
@@ -975,9 +1025,9 @@ class OutstandingDataTest {
                 noExpiry(), null); // TSN 14
 
         // Ack 9, 12-14, three times, to trigger retransmission.
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(3, 3)), false);
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(3, 4)), false);
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(3, 5)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(3, 3)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(3, 4)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(3, 5)), false);
 
         assertEquals(
                 List.of(
@@ -1024,7 +1074,7 @@ class OutstandingDataTest {
                 noExpiry(), null);
 
         // Ack TSN=9,11,13: 11 and 13 are newly acked, reflected in bytes_acked.
-        var ack1 = buf.handleSack(new TransmissionSequenceNumber(9),
+        var ack1 = buf.handleSack(now(), new TransmissionSequenceNumber(9),
                 List.of(new GapAckBlock(2, 2), new GapAckBlock(4, 4)), false);
         assertEquals(2, ack1.payloadBytesAcked);
         assertEquals(chunkSize * 2, ack1.packetBytesAcked);
@@ -1042,7 +1092,7 @@ class OutstandingDataTest {
                 buf.chunkStates());
 
         // Receive a SACK advancing the Cumulative TSN to 13.
-        var ack2 = buf.handleSack(new TransmissionSequenceNumber(13), List.of(), false);
+        var ack2 = buf.handleSack(now(), new TransmissionSequenceNumber(13), List.of(), false);
 
         // Only TSN 10 and 12 should be counted as "newly acked" bytes.
         assertEquals(2, ack2.payloadBytesAcked);
@@ -1058,7 +1108,7 @@ class OutstandingDataTest {
         buf.insert(MESSAGE_ID, seq.ordered(bytes("a"), "B"), now(), 0, noExpiry(), null);
 
         // Abandon the message, which adds a placeholder fragment (TSN=11).
-        buf.nackAll();
+        buf.nackAll(now());
 
         assertEquals(
                 List.of(
@@ -1068,7 +1118,7 @@ class OutstandingDataTest {
                 buf.chunkStates());
 
         // A FORWARD-TSN is sent, which is then acked with TSN=11.
-        var ack = buf.handleSack(new TransmissionSequenceNumber(11), List.of(), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(11), List.of(), false);
 
         // Only the actual data (TSN 10) should contribute to bytes_acked, not TSN=11.
         assertEquals(1, ack.payloadBytesAcked);
@@ -1090,11 +1140,11 @@ class OutstandingDataTest {
         generator.add(buf, new StreamId(1), "e", "BE"); // TSN 14
 
         // 2. TSN 12 is gap-acked early.
-        buf.handleSack(new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 2)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 2)), false);
 
         // 3. Trigger Fast Retransmit for TSN 11 by 3 miss indications.
-        buf.handleSack(new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 3)), false);
-        buf.handleSack(new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 4)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 3)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(10), List.of(new GapAckBlock(2, 4)), false);
 
         assertTrue(buf.hasDataToBeFastRetransmitted());
 
@@ -1128,15 +1178,15 @@ class OutstandingDataTest {
         insert(buf, seq.ordered(bytes("e"), "E"));
 
         // Nack TSN 10 three consecutive times using Gap Ack Blocks
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
-        buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false);
-        var ack = buf.handleSack(new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 2)), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 3)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(9), List.of(new GapAckBlock(2, 4)), false);
 
         assertTrue(ack.hasPacketLoss);
         assertTrue(buf.hasDataToBeRetransmitted());
 
         // Acknowledge all chunks: the delayed packet arrived.
-        buf.handleSack(new TransmissionSequenceNumber(14), List.of(), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(14), List.of(), false);
 
         // There are no chunks marked for retransmissions.
         assertTrue(buf.drainChunksToFastRetransmit(now(), 1000).isEmpty());
@@ -1156,7 +1206,7 @@ class OutstandingDataTest {
 
         // Ack TSN 11, 15 (which is not sent yet, so malformed).
         var gab = List.of(new GapAckBlock(4, 4));
-        buf.handleSack(new TransmissionSequenceNumber(11), gab, true);
+        buf.handleSack(now(), new TransmissionSequenceNumber(11), gab, true);
     }
 
     @Test
@@ -1171,7 +1221,7 @@ class OutstandingDataTest {
         insert(buf, seq.ordered(bytes("d"), "E"));
 
         // Ack everything up to TSN 13.
-        buf.handleSack(new TransmissionSequenceNumber(13), List.of(), false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(13), List.of(), false);
 
         // Insert TSN 14, 15.
         insert(buf, seq.ordered(bytes("e"), "B"));
@@ -1179,7 +1229,7 @@ class OutstandingDataTest {
 
         // Assume a valid (but old) SACK is received, acking TSN 5, 15.
         var gab = List.of(new GapAckBlock(10, 10));
-        buf.handleSack(new TransmissionSequenceNumber(5), gab, false);
+        buf.handleSack(now(), new TransmissionSequenceNumber(5), gab, false);
     }
 
     @Test
@@ -1188,7 +1238,7 @@ class OutstandingDataTest {
 
         // This shouldn't panic.
         var isInFastRecovery = true;
-        buf.handleSack(new TransmissionSequenceNumber(Integer.MAX_VALUE - 1), // u32::MAX / 2 - 1
+        buf.handleSack(now(), new TransmissionSequenceNumber(Integer.MAX_VALUE - 1), // u32::MAX / 2 - 1
                 List.of(new GapAckBlock(2, 2)), isInFastRecovery);
     }
 
@@ -1210,11 +1260,11 @@ class OutstandingDataTest {
 
         // Nack TSN 0x7FFFFFFF three times, with growing gap ack blocks acking TSNs on the
         // other side of the wrap.
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(0x7FFFFFFE), List.of(new GapAckBlock(2, 2)), false)
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(0x7FFFFFFE), List.of(new GapAckBlock(2, 2)), false)
                 .hasPacketLoss);
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(0x7FFFFFFE), List.of(new GapAckBlock(2, 3)), false)
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(0x7FFFFFFE), List.of(new GapAckBlock(2, 3)), false)
                 .hasPacketLoss);
-        var ack = buf.handleSack(new TransmissionSequenceNumber(0x7FFFFFFE), List.of(new GapAckBlock(2, 4)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(0x7FFFFFFE), List.of(new GapAckBlock(2, 4)), false);
         assertTrue(ack.hasPacketLoss);
         assertEquals(new TransmissionSequenceNumber(0x80000002), ack.highestTsnAcked);
 
@@ -1235,7 +1285,7 @@ class OutstandingDataTest {
         assertFalse(buf.hasDataToBeRetransmitted());
 
         // The cumulative TSN ack finally advances across the wrap, acking everything.
-        ack = buf.handleSack(new TransmissionSequenceNumber(0x80000002), List.of(), false);
+        ack = buf.handleSack(now(), new TransmissionSequenceNumber(0x80000002), List.of(), false);
         assertEquals(1, ack.payloadBytesAcked);
         assertEquals(DATA_CHUNK_HEADER_SIZE + roundUpTo4(1), ack.packetBytesAcked);
         assertTrue(buf.isEmpty());
@@ -1263,11 +1313,11 @@ class OutstandingDataTest {
 
         // Nack TSN 0xFFFFFFFF three times, with growing gap ack blocks acking TSNs on the
         // other side of the wrap.
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(0xFFFFFFFE), List.of(new GapAckBlock(2, 2)), false)
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(0xFFFFFFFE), List.of(new GapAckBlock(2, 2)), false)
                 .hasPacketLoss);
-        assertFalse(buf.handleSack(new TransmissionSequenceNumber(0xFFFFFFFE), List.of(new GapAckBlock(2, 3)), false)
+        assertFalse(buf.handleSack(now(), new TransmissionSequenceNumber(0xFFFFFFFE), List.of(new GapAckBlock(2, 3)), false)
                 .hasPacketLoss);
-        var ack = buf.handleSack(new TransmissionSequenceNumber(0xFFFFFFFE), List.of(new GapAckBlock(2, 4)), false);
+        var ack = buf.handleSack(now(), new TransmissionSequenceNumber(0xFFFFFFFE), List.of(new GapAckBlock(2, 4)), false);
         assertTrue(ack.hasPacketLoss);
         assertEquals(new TransmissionSequenceNumber(0x00000002), ack.highestTsnAcked);
 
@@ -1288,7 +1338,7 @@ class OutstandingDataTest {
         assertFalse(buf.hasDataToBeRetransmitted());
 
         // The cumulative TSN ack finally advances across the wrap, acking everything.
-        ack = buf.handleSack(new TransmissionSequenceNumber(0x00000002), List.of(), false);
+        ack = buf.handleSack(now(), new TransmissionSequenceNumber(0x00000002), List.of(), false);
         assertEquals(1, ack.payloadBytesAcked);
         assertEquals(DATA_CHUNK_HEADER_SIZE + roundUpTo4(1), ack.packetBytesAcked);
         assertTrue(buf.isEmpty());
@@ -1311,7 +1361,7 @@ class OutstandingDataTest {
         insert(buf, seq.ordered(bytes("d"), "E")); // TSN 0x80000001
 
         // T3-rtx expires: everything is queued for (normal) retransmission.
-        buf.nackAll();
+        buf.nackAll(now());
         assertEquals(
                 List.of(
                         new ChunkStateEntry(new TransmissionSequenceNumber(0x7FFFFFFD), ChunkState.ACKED),
@@ -1348,7 +1398,7 @@ class OutstandingDataTest {
         insert(buf, seq.ordered(bytes("d"), "E")); // TSN 0x00000001
 
         // T3-rtx expires: everything is queued for (normal) retransmission.
-        buf.nackAll();
+        buf.nackAll(now());
         assertEquals(
                 List.of(
                         new ChunkStateEntry(new TransmissionSequenceNumber(0xFFFFFFFD), ChunkState.ACKED),
@@ -1400,13 +1450,13 @@ class OutstandingDataTest {
         var cumulativeTsnAck = new TransmissionSequenceNumber(9);
         var gab = List.of(new GapAckBlock(2, WINDOW));
         for (var i = 0; i < 20_000; i++) {
-            buf.handleSack(cumulativeTsnAck, gab, false);
+            buf.handleSack(now(), cumulativeTsnAck, gab, false);
         }
         var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         var rounds = 2_000;
         var before = threads.getCurrentThreadAllocatedBytes();
         for (var i = 0; i < rounds; i++) {
-            buf.handleSack(cumulativeTsnAck, gab, false);
+            buf.handleSack(now(), cumulativeTsnAck, gab, false);
         }
         var perSack = (threads.getCurrentThreadAllocatedBytes() - before) / rounds;
         assertTrue(perSack <= MAX_BYTES_PER_SACK, "a SACK with one gap ack block allocated " + perSack + " bytes");
@@ -1432,9 +1482,206 @@ class OutstandingDataTest {
             if (i == warmup) {
                 before = threads.getCurrentThreadAllocatedBytes();
             }
-            buf.handleSack(cumulativeTsnAck, blocks.get(i), false);
+            buf.handleSack(now(), cumulativeTsnAck, blocks.get(i), false);
         }
         var perSack = (threads.getCurrentThreadAllocatedBytes() - before) / rounds;
         assertTrue(perSack <= MAX_BYTES_PER_SACK, "a SACK that nacks a range allocated " + perSack + " bytes");
+    }
+
+    private static TransmissionSequenceNumber tsn(int value) {
+        return new TransmissionSequenceNumber(value);
+    }
+
+    private static List<TransmissionSequenceNumber> tsnsOf(List<SentChunk> chunks) {
+        return chunks.stream().map(SentChunk::tsn).toList();
+    }
+
+    private static List<ChunkStateEntry> states(Object... tsnAndState) {
+        var states = new java.util.ArrayList<ChunkStateEntry>();
+        for (var i = 0; i < tsnAndState.length; i += 2) {
+            states.add(new ChunkStateEntry(tsn((Integer) tsnAndState[i]), (ChunkState) tsnAndState[i + 1]));
+        }
+        return states;
+    }
+
+    private static void insertExpiring(OutstandingData buf, int messageId, DataFragment data,
+                                       SocketTime expiresAt) {
+        buf.insert(new OutgoingMessageId(messageId), data, now(), 0xFFFF, expiresAt, null);
+    }
+
+    @Test
+    void expiresChunkBeforeRetransmittingWhenBehindNonExpiredChunk() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, tsn(9));
+        var seq = new DataSequencer(new StreamId(1));
+        var expiry = now().plus(Duration.ofMillis(50));
+
+        // TSN 10 is reliable (never expires).
+        insertExpiring(buf, 1, seq.ordered(bytes("a"), "BE"), noExpiry());
+        // TSN 11 and 12 have a limited lifetime.
+        insertExpiring(buf, 2, seq.ordered(bytes("b"), "B"), expiry);
+        insertExpiring(buf, 2, seq.ordered(bytes("c"), "E"), expiry);
+
+        buf.nackAll(now());
+
+        // `expireOutstandingChunks` stops at the first non-expired chunk (TSN 10).
+        buf.expireOutstandingChunks(expiry);
+        assertEquals(states(9, ChunkState.ACKED, 10, ChunkState.TO_BE_RETRANSMITTED,
+                11, ChunkState.TO_BE_RETRANSMITTED, 12, ChunkState.TO_BE_RETRANSMITTED), buf.chunkStates());
+
+        // When extracting chunks for retransmission, TSN 11 and 12 are expired and abandoned
+        // instead of being retransmitted.
+        assertEquals(List.of(tsn(10)), tsnsOf(buf.drainChunksToRetransmit(expiry, 1000)));
+        assertFalse(buf.hasUnsentMessagesToDiscard());
+        assertEquals(states(9, ChunkState.ACKED, 10, ChunkState.IN_FLIGHT,
+                11, ChunkState.ABANDONED, 12, ChunkState.ABANDONED), buf.chunkStates());
+        assertFalse(buf.shouldSendForwardTsn());
+
+        // Once TSN 10 is acknowledged, FORWARD-TSN can be sent for TSN 11 and 12.
+        buf.handleSack(expiry, tsn(10), List.of(), false);
+        assertTrue(buf.shouldSendForwardTsn());
+        assertEquals(tsn(12), buf.createForwardTsn().newCumulativeTsn());
+    }
+
+    @Test
+    void expiresChunkOnNackAll() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, tsn(9));
+        var seq = new DataSequencer(new StreamId(1));
+        var expiry = now().plus(Duration.ofMillis(50));
+
+        // TSN 10 is reliable (never expires).
+        insertExpiring(buf, 1, seq.ordered(bytes("a"), "BE"), noExpiry());
+        // TSN 11 and 12 have a limited lifetime.
+        insertExpiring(buf, 2, seq.ordered(bytes("b"), "B"), expiry);
+        insertExpiring(buf, 2, seq.ordered(bytes("c"), "E"), expiry);
+
+        buf.nackAll(expiry);
+
+        assertEquals(states(9, ChunkState.ACKED, 10, ChunkState.TO_BE_RETRANSMITTED,
+                11, ChunkState.ABANDONED, 12, ChunkState.ABANDONED), buf.chunkStates());
+        assertFalse(buf.hasUnsentMessagesToDiscard());
+    }
+
+    @Test
+    void expiresChunkWhenNackedThreeTimes() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, tsn(9));
+        var seq = new DataSequencer(new StreamId(1));
+        var expiry = now().plus(Duration.ofMillis(50));
+
+        // TSN 10 is reliable (never expires).
+        insertExpiring(buf, 1, seq.ordered(bytes("a"), "BE"), noExpiry());
+        // TSN 11 has a limited lifetime.
+        insertExpiring(buf, 2, seq.ordered(bytes("b"), "BE"), expiry);
+        // TSN 12, 13, 14 are used to trigger 3 miss indications.
+        insertExpiring(buf, 3, seq.ordered(bytes("c"), "BE"), noExpiry());
+        insertExpiring(buf, 4, seq.ordered(bytes("d"), "BE"), noExpiry());
+        insertExpiring(buf, 5, seq.ordered(bytes("e"), "BE"), noExpiry());
+
+        buf.handleSack(now().plus(Duration.ofMillis(10)), tsn(9), List.of(new GapAckBlock(3, 3)), false);
+        buf.handleSack(now().plus(Duration.ofMillis(20)), tsn(9), List.of(new GapAckBlock(3, 4)), false);
+        // The third miss indication arrives when TSN 11 has expired.
+        buf.handleSack(expiry, tsn(9), List.of(new GapAckBlock(3, 5)), false);
+
+        assertEquals(states(9, ChunkState.ACKED, 10, ChunkState.TO_BE_RETRANSMITTED,
+                11, ChunkState.ABANDONED, 12, ChunkState.ACKED, 13, ChunkState.ACKED,
+                14, ChunkState.ACKED), buf.chunkStates());
+        assertEquals(List.of(tsn(10)), tsnsOf(buf.drainChunksToFastRetransmit(expiry, 1000)));
+    }
+
+    @Test
+    void expiredChunkDoesNotConsumeRetransmissionBudget() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, tsn(9));
+        var seq = new DataSequencer(new StreamId(1));
+        var expiry = now().plus(Duration.ofMillis(50));
+        var payload = "x".repeat(100);
+
+        // TSN 10 has a limited lifetime.
+        insertExpiring(buf, 1, seq.ordered(bytes(payload), "BE"), expiry);
+        // TSN 11 is reliable (never expires).
+        insertExpiring(buf, 2, seq.ordered(bytes(payload), "BE"), noExpiry());
+
+        buf.nackAll(now());
+
+        // Budget fits exactly one chunk. TSN 10 should be expired without consuming budget,
+        // allowing TSN 11 to be returned.
+        var oneChunkBudget = DATA_CHUNK_HEADER_SIZE + payload.length();
+        assertEquals(List.of(tsn(11)), tsnsOf(buf.drainChunksToRetransmit(expiry, oneChunkBudget)));
+        assertEquals(states(9, ChunkState.ACKED, 10, ChunkState.ABANDONED, 11, ChunkState.IN_FLIGHT),
+                buf.chunkStates());
+    }
+
+    @Test
+    void doesNotExpireChunkBeforeExpiryTimestamp() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, tsn(9));
+        var seq = new DataSequencer(new StreamId(1));
+        var expiry = now().plus(Duration.ofMillis(50));
+
+        // TSN 10 is reliable (never expires).
+        insertExpiring(buf, 1, seq.ordered(bytes("a"), "BE"), noExpiry());
+        // TSN 11 and 12 have a limited lifetime.
+        insertExpiring(buf, 2, seq.ordered(bytes("b"), "B"), expiry);
+        insertExpiring(buf, 2, seq.ordered(bytes("c"), "E"), expiry);
+
+        buf.nackAll(now());
+
+        // At 1ms before expiry, all three chunks are still valid and returned.
+        assertEquals(List.of(tsn(10), tsn(11), tsn(12)),
+                tsnsOf(buf.drainChunksToRetransmit(expiry.minus(Duration.ofMillis(1)), 1000)));
+    }
+
+    @Test
+    void expiresFastRetransmitLeftoverChunkOnNormalRetransmit() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, tsn(9));
+        var seq = new DataSequencer(new StreamId(1));
+        var expiry = now().plus(Duration.ofMillis(50));
+        var payload = "x".repeat(100);
+
+        // TSN 10 is reliable (never expires).
+        insertExpiring(buf, 1, seq.ordered(bytes(payload), "BE"), noExpiry());
+        // TSN 11 has a limited lifetime.
+        insertExpiring(buf, 2, seq.ordered(bytes(payload), "BE"), expiry);
+        // TSN 12, 13, 14 are used to trigger 3 miss indications.
+        insertExpiring(buf, 3, seq.ordered(bytes("c"), "BE"), noExpiry());
+        insertExpiring(buf, 4, seq.ordered(bytes("d"), "BE"), noExpiry());
+        insertExpiring(buf, 5, seq.ordered(bytes("e"), "BE"), noExpiry());
+
+        buf.handleSack(now().plus(Duration.ofMillis(10)), tsn(9), List.of(new GapAckBlock(3, 3)), false);
+        buf.handleSack(now().plus(Duration.ofMillis(20)), tsn(9), List.of(new GapAckBlock(3, 4)), false);
+        // The third miss indication arrives before TSN 11 has expired.
+        var t3 = now().plus(Duration.ofMillis(30));
+        buf.handleSack(t3, tsn(9), List.of(new GapAckBlock(3, 5)), false);
+
+        // Only TSN 10 fits in the fast-retransmit packet; TSN 11 is moved to the set of chunks
+        // to be (normally) retransmitted.
+        var oneChunkBudget = DATA_CHUNK_HEADER_SIZE + payload.length();
+        assertEquals(List.of(tsn(10)), tsnsOf(buf.drainChunksToFastRetransmit(t3, oneChunkBudget)));
+
+        // Later, TSN 11 has expired and is abandoned when extracted.
+        assertTrue(buf.drainChunksToRetransmit(expiry, 1000).isEmpty());
+        assertEquals(states(9, ChunkState.ACKED, 10, ChunkState.IN_FLIGHT, 11, ChunkState.ABANDONED,
+                12, ChunkState.ACKED, 13, ChunkState.ACKED, 14, ChunkState.ACKED), buf.chunkStates());
+    }
+
+    @Test
+    void expiresChunkBeforeRetransmittingWithPlaceholder() {
+        var buf = new OutstandingData(DATA_CHUNK_HEADER_SIZE, tsn(9));
+        var seq = new DataSequencer(new StreamId(1));
+        var expiry = now().plus(Duration.ofMillis(50));
+
+        // TSN 10 is reliable (never expires).
+        insertExpiring(buf, 1, seq.ordered(bytes("a"), "BE"), noExpiry());
+        // TSN 11 is the beginning of a multi-fragment message with a limited lifetime, with
+        // remaining unsent fragments still in the send queue.
+        insertExpiring(buf, 2, seq.ordered(bytes("b"), "B"), expiry);
+
+        buf.nackAll(now());
+
+        assertEquals(List.of(tsn(10)), tsnsOf(buf.drainChunksToRetransmit(expiry, 1000)));
+
+        // An unsent end placeholder was appended at TSN 12 and marked abandoned.
+        assertEquals(tsn(13), buf.nextTsn());
+        assertEquals(states(9, ChunkState.ACKED, 10, ChunkState.IN_FLIGHT, 11, ChunkState.ABANDONED,
+                12, ChunkState.ABANDONED), buf.chunkStates());
+        assertEquals(List.of(new MessageRef(new StreamId(1), new OutgoingMessageId(2))),
+                buf.takeUnsentMessagesToDiscard());
     }
 }

@@ -57,6 +57,7 @@ class IDataChunkTest {
         assertEquals(new FragmentSequenceNumber(0), c.data().fsn());
         assertTrue(c.data().isBeginning());
         assertFalse(c.data().isEnd());
+        assertFalse(c.immediateAck());
         assertArrayEquals(new byte[]{1}, c.data().payload());
     }
 
@@ -71,7 +72,7 @@ class IDataChunkTest {
                 new byte[]{1, 2, 3, 4, 5},
                 true,
                 false);
-        var chunk = new IDataChunk(new TransmissionSequenceNumber(123), data);
+        var chunk = new IDataChunk(new TransmissionSequenceNumber(123), data, true);
         var serialized = new byte[chunk.serializedSize()];
         chunk.serializeTo(serialized, 0);
 
@@ -81,6 +82,7 @@ class IDataChunkTest {
         assertEquals(new MessageId(789), deserialized.data().mid());
         assertEquals(new PayloadProtocolId(9090), deserialized.data().ppid());
         assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, deserialized.data().payload());
+        assertTrue(deserialized.immediateAck());
 
         assertEquals(
                 "I-DATA, type=ordered::first, tsn=123, mid=456, ssn=789, ppid=9090, length=5",
@@ -112,6 +114,7 @@ class IDataChunkTest {
         assertEquals(new FragmentSequenceNumber(8), c.data().fsn());
         assertFalse(c.data().isBeginning());
         assertTrue(c.data().isEnd());
+        assertFalse(c.immediateAck());
         assertArrayEquals(new byte[]{1}, c.data().payload());
     }
 
@@ -126,7 +129,7 @@ class IDataChunkTest {
                 new byte[]{1, 2, 3, 4, 5},
                 false,
                 false);
-        var chunk = new IDataChunk(new TransmissionSequenceNumber(123), data);
+        var chunk = new IDataChunk(new TransmissionSequenceNumber(123), data, false);
         var serialized = new byte[chunk.serializedSize()];
         chunk.serializeTo(serialized, 0);
 
@@ -137,6 +140,7 @@ class IDataChunkTest {
         assertEquals(new PayloadProtocolId(0), deserialized.data().ppid());
         assertEquals(new FragmentSequenceNumber(10), deserialized.data().fsn());
         assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, deserialized.data().payload());
+        assertFalse(deserialized.immediateAck());
 
         assertEquals(
                 "I-DATA, type=ordered::middle, tsn=123, mid=456, ssn=789, ppid=0, length=5",

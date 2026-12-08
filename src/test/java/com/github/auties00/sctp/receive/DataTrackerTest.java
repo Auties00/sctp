@@ -415,6 +415,32 @@ class DataTrackerTest {
     }
 
     @Test
+    void sendsSackWhenImmediateAckIsSet() {
+        var now = START_TIME;
+        var d = new DataTracker(INITIAL_TSN, SctpOptions.defaults());
+
+        d.observe(now, new TransmissionSequenceNumber(11), false);
+        d.observePacketEnd(now);
+        assertNull(d.nextTimeout());
+        assertTrue(d.shouldSendAck(now, false));
+
+        d.observe(now, new TransmissionSequenceNumber(12), true);
+        d.observePacketEnd(now);
+        assertNull(d.nextTimeout());
+        assertTrue(d.shouldSendAck(now, false));
+
+        d.observe(now, new TransmissionSequenceNumber(13), false);
+        d.observePacketEnd(now);
+        assertNotNull(d.nextTimeout());
+        assertFalse(d.shouldSendAck(now, false));
+
+        d.observe(now, new TransmissionSequenceNumber(14), true);
+        d.observePacketEnd(now);
+        assertNull(d.nextTimeout());
+        assertTrue(d.shouldSendAck(now, false));
+    }
+
+    @Test
     void sendsSackEveryPacketOnPacketLoss() {
         var now = START_TIME;
         var d = new DataTracker(INITIAL_TSN, SctpOptions.defaults());

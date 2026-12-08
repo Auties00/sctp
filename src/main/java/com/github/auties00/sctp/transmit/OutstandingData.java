@@ -77,13 +77,15 @@ final class OutstandingData {
      *
      * <p>Note: This may discard unsent messages. Call {@link #takeUnsentMessagesToDiscard()}.
      *
+     * @param now              the current time, at which a chunk reaching the NACK threshold is
+     *                         abandoned instead of retransmitted if it has expired
      * @param cumulativeTsnAck the cumulative TSN ack of the SACK
      * @param gapAckBlocks     the gap ack blocks of the SACK
      * @param isInFastRecovery whether the retransmission queue is in fast recovery
      * @return what the SACK acked and nacked
      */
-    AckInfo handleSack(TransmissionSequenceNumber cumulativeTsnAck, List<GapAckBlock> gapAckBlocks,
-                       boolean isInFastRecovery) {
+    AckInfo handleSack(SocketTime now, TransmissionSequenceNumber cumulativeTsnAck,
+                       List<GapAckBlock> gapAckBlocks, boolean isInFastRecovery) {
         var cumulativeTsnAckAdvanced = cumulativeTsnAck.compareTo(lastCumulativeTsnAck) > 0;
 
         var ackInfo = new AckInfo(cumulativeTsnAck);
@@ -95,7 +97,7 @@ final class OutstandingData {
         ackGapBlocks(cumulativeTsnAck, gapAckBlocks, ackInfo);
 
         // NACK and possibly mark for retransmit chunks that weren't acked.
-        nackBetweenAckBlocks(cumulativeTsnAck, gapAckBlocks, isInFastRecovery,
+        nackBetweenAckBlocks(now, cumulativeTsnAck, gapAckBlocks, isInFastRecovery,
                 cumulativeTsnAckAdvanced, ackInfo);
         return ackInfo;
     }
@@ -149,7 +151,8 @@ final class OutstandingData {
         }
     }
 
-    private void nackBetweenAckBlocks(TransmissionSequenceNumber cumulativeTsnAck, List<GapAckBlock> gapAckBlocks,
+    private void nackBetweenAckBlocks(SocketTime now, TransmissionSequenceNumber cumulativeTsnAck,
+                                      List<GapAckBlock> gapAckBlocks,
                                       boolean isInFastRecovery, boolean cumulativeTsnAckAdvanced,
                                       AckInfo ackInfo) {
         // Mark everything between the blocks as NACKed or to be transmitted.
@@ -188,7 +191,28 @@ final class OutstandingData {
             // Nacking a chunk may append a placeholder item, which the following blocks may reach
             var last = Math.min(Math.min(base + block.start() - 1, maxOffsetToNack), outstandingData.size());
             for (var offset = first; offset <= last; offset++) {
-                ackInfo.hasPacketLoss |= nackChunk((int) offset - 1, null, false, !isInFastRecovery);
+                // From <https://datatracker.ietf.org/doc/html/rfc9260#section-7.2.4-5.5.1>:
+                //
+                //   Mark the DATA chunk(s) as being fast retransmitted and thus ineligible for a
+                //   subsequent Fast Retransmit.
+                //
+                // A chunk that has been retransmitted may be reported as missing by SACKs that the
+                // peer generated before the retransmission reached it. Those are not miss
+                // indications for the retransmitted chunk.
+                if (outstandingData.get((int) offset - 1).isMissIndication(ackInfo.highestTsnAcked)) {
+                    // From <https://datatracker.ietf.org/doc/html/rfc9260#section-7.2.4>:
+                    //
+                    //   3) Determine how many of the earliest (i.e., lowest TSN) DATA chunks marked
+                    //   for retransmission will fit into a single packet [...] Retransmit those K
+                    //   DATA chunks in a single packet. When a Fast Retransmit is being performed,
+                    //   the sender SHOULD ignore the value of cwnd and SHOULD NOT delay
+                    //   retransmission for this single packet.
+                    //
+                    // This applies to every chunk that reaches the miss indication threshold,
+                    // whether or not the endpoint is already in fast recovery. Only the
+                    // cwnd/ssthresh adjustment (step 2) is skipped while in fast recovery.
+                    ackInfo.hasPacketLoss |= nackChunk(now, (int) offset - 1, null, false, true);
+                }
             }
             prevBlockLastAcked = base + block.end();
         }
@@ -198,21 +222,28 @@ final class OutstandingData {
         // highest_tsn_acked (see above) should be considered when NACKing.
     }
 
-    private boolean nackChunk(TransmissionSequenceNumber tsn, boolean retransmitNow, boolean doFastRetransmit) {
-        return nackChunk((int) (tsn.distanceTo(lastCumulativeTsnAck) - 1), tsn, retransmitNow, doFastRetransmit);
+    private boolean nackChunk(SocketTime now, TransmissionSequenceNumber tsn, boolean retransmitNow,
+                              boolean doFastRetransmit) {
+        return nackChunk(now, (int) (tsn.distanceTo(lastCumulativeTsnAck) - 1), tsn, retransmitNow,
+                doFastRetransmit);
     }
 
     /**
-     * Nacks the item at {@code index}.
+     * Nacks the item at {@code index}, possibly marking it for retransmission or abandoning it
+     * (when it reached its retransmission limit or has expired at {@code now}). If
+     * {@code doFastRetransmit} is set and the item has been nacked enough times to be
+     * retransmitted, it is scheduled to be fast retransmitted, without regard to cwnd: this is
+     * done for losses detected by SACKs, but not for those detected by T3-rtx expiry.
      *
      * @param tsn the TSN of that item, or null to build it only when the nack keeps it
+     * @return true if the chunk was marked for retransmission or abandoned, indicating packet loss
      */
-    private boolean nackChunk(int index, TransmissionSequenceNumber tsn, boolean retransmitNow,
-                              boolean doFastRetransmit) {
+    private boolean nackChunk(SocketTime now, int index, TransmissionSequenceNumber tsn,
+                              boolean retransmitNow, boolean doFastRetransmit) {
         var item = outstandingData.get(index);
         var wasOutstanding = item.isOutstanding();
 
-        var action = item.nack(retransmitNow);
+        var action = item.nack(now, retransmitNow);
 
         if (wasOutstanding && !item.isOutstanding()) {
             unackedPayloadBytes -= item.data.payloadLength();
@@ -286,20 +317,40 @@ final class OutstandingData {
         return taken;
     }
 
+    /**
+     * Removes from {@code tsns} and returns the chunks that fit within {@code maxSize} bytes, in
+     * TSN order, marking them as retransmitted. Any chunk encountered that has expired at
+     * {@code now} is abandoned (along with all other fragments of its message) and removed from
+     * {@code tsns} instead of being returned, without consuming any of {@code maxSize}.
+     */
     private List<SentChunk> extractChunksThatCanFit(SocketTime now, int maxSize,
                                                     TreeSet<TransmissionSequenceNumber> tsns) {
         var result = new ArrayList<SentChunk>();
         if (tsns.isEmpty()) {
             return result;
         }
-        for (var tsn : tsns) {
+        // The set is walked by value rather than with an iterator, as `abandonAllFor` removes the
+        // fragments of an expired message from it (when it is `toBeRetransmitted`) while it is
+        // walked; every chunk taken or abandoned is removed right away.
+        for (var tsn = tsns.first(); tsn != null; tsn = tsns.higher(tsn)) {
             var index = (int) (tsn.distanceTo(lastCumulativeTsnAck) - 1);
             var item = outstandingData.get(index);
 
+            if (item.isAbandoned()) {
+                // Abandoned together with an earlier, expired fragment of the same message.
+                tsns.remove(tsn);
+                continue;
+            }
+
             assert item.shouldBeRetransmitted();
             assert !item.isOutstanding();
-            assert !item.isAbandoned();
             assert !item.isAcked();
+
+            if (item.hasExpired(now)) {
+                abandonAllFor(tsn);
+                tsns.remove(tsn);
+                continue;
+            }
 
             var size = SctpMath.roundUpTo4(dataChunkHeaderSize + item.data.payloadLength());
             if (size > maxSize) {
@@ -310,8 +361,9 @@ final class OutstandingData {
                 // T3-rtx expired.
                 break;
             }
-            item.markAsRetransmitted(now);
+            item.markAsRetransmitted(now, nextTsn());
             result.add(new SentChunk(tsn, item.data));
+            tsns.remove(tsn);
             maxSize -= size;
             unackedPayloadBytes += item.data.payloadLength();
             unackedPacketBytes += size;
@@ -320,17 +372,17 @@ final class OutstandingData {
                 break;
             }
         }
-        for (var extracted : result) {
-            tsns.remove(extracted.tsn());
-        }
         return result;
     }
 
     /**
      * Removes and returns as many of the chunks that are eligible for fast retransmissions and
-     * that would fit in a single packet of {@code maxSize}. The eligible chunks that didn't fit
-     * will be marked for (normal) retransmission and will not be returned if this method is
-     * called again.
+     * that would fit in a single packet of {@code maxSize}. Any chunks encountered that have
+     * expired at {@code now} are abandoned instead of being returned. The eligible chunks that
+     * didn't fit will be marked for (normal) retransmission and will not be returned if this
+     * method is called again.
+     *
+     * <p>Note: This may discard unsent messages. Call {@link #takeUnsentMessagesToDiscard()}.
      *
      * @param now     the current time
      * @param maxSize the number of bytes available in the packet
@@ -353,7 +405,8 @@ final class OutstandingData {
 
     /**
      * Given {@code maxSize} of space left in a packet, removes and returns the chunks that can be
-     * added to it.
+     * added to it. Any chunks encountered that have expired at {@code now} are abandoned (along
+     * with all other fragments of the same message) instead of being returned.
      *
      * <p>Note: This may discard unsent messages. Call {@link #takeUnsentMessagesToDiscard()}.
      *
@@ -418,12 +471,17 @@ final class OutstandingData {
                                 + item.data.mid() + " as expired");
                 tsnsToExpire.add(tsn);
             } else {
-                // A non-expired chunk. No need to iterate any further.
+                // A non-expired chunk means there's no need to continue as no FORWARD-TSN can be
+                // sent past this point anyway.
                 break;
             }
         }
         for (var tsnToExpire : tsnsToExpire) {
-            abandonAllFor(tsnToExpire);
+            // A TSN may already have been abandoned by `abandonAllFor`, being a fragment of the
+            // same message as a previously expired chunk.
+            if (!outstandingData.get((int) (tsnToExpire.distanceTo(lastCumulativeTsnAck) - 1)).isAbandoned()) {
+                abandonAllFor(tsnToExpire);
+            }
         }
     }
 
@@ -618,11 +676,14 @@ final class OutstandingData {
     }
 
     /**
-     * Nacks all outstanding data.
+     * Nacks all outstanding data. Chunks that have expired at {@code now} are abandoned instead of
+     * being marked for retransmission.
      *
      * <p>Note: This may discard unsent messages. Call {@link #takeUnsentMessagesToDiscard()}.
+     *
+     * @param now the current time
      */
-    void nackAll() {
+    void nackAll(SocketTime now) {
         // A two-pass algorithm is needed, as nacking a chunk may append placeholder items,
         // invalidating a plain index iteration.
         var tsnsToNack = new ArrayList<TransmissionSequenceNumber>();
@@ -636,7 +697,7 @@ final class OutstandingData {
         }
 
         for (var tsnToNack : tsnsToNack) {
-            nackChunk(tsnToNack, true, false);
+            nackChunk(now, tsnToNack, true, false);
         }
     }
 
@@ -845,6 +906,9 @@ final class OutstandingData {
         // Mutable state:
         ItemState state;
         int numRetransmissions; // u16
+        // The minimum TSN a SACK must newly acknowledge to count as a miss indication after this
+        // chunk has been retransmitted; null until it is.
+        TransmissionSequenceNumber retransmissionBoundaryTsn;
 
         Item(OutgoingMessageId messageId, int maxRetransmissions, SocketTime expiresAt,
              LifecycleId lifecycleId, DataFragment data, ItemState state, int numRetransmissions) {
@@ -939,13 +1003,16 @@ final class OutstandingData {
         }
 
         /**
-         * NACKs this chunk, returning what should be done with it.
+         * NACKs this chunk, returning what should be done with it. A chunk that reached its
+         * retransmission limit, or that has expired at {@code now}, is abandoned instead of being
+         * marked for retransmission.
          *
+         * @param now           the current time
          * @param retransmitNow true to schedule a retransmission (or abandon the chunk) right
          *                      away, without waiting for the NACK threshold to be reached
          * @return the action to take
          */
-        NackAction nack(boolean retransmitNow) {
+        NackAction nack(SocketTime now, boolean retransmitNow) {
             SocketTime timeSent;
             int nackCount;
             switch (state) {
@@ -966,7 +1033,8 @@ final class OutstandingData {
 
             if (retransmitNow || newNackCount >= NUMBER_OF_NACKS_FOR_RETRANSMISSION) {
                 // 0xFFFF is the unlimited sentinel, not a limit: a reliable chunk is never abandoned
-                if (maxRetransmissions == 0xFFFF || numRetransmissions < maxRetransmissions) {
+                if ((maxRetransmissions == 0xFFFF || numRetransmissions < maxRetransmissions)
+                        && !hasExpired(now)) {
                     state = new ItemState.QueuedForRetransmission(timeSent);
                     return NackAction.RETRANSMIT;
                 }
@@ -978,13 +1046,36 @@ final class OutstandingData {
         }
 
         /**
-         * Marks this chunk as retransmitted at {@code now}.
+         * Marks this chunk as retransmitted at {@code now}: it becomes outstanding again, with its
+         * NACK count cleared.
          *
-         * @param now the current time
+         * @param now     the current time
+         * @param nextTsn the TSN that will be assigned to the next chunk sent after this
+         *                retransmission
          */
-        void markAsRetransmitted(SocketTime now) {
+        void markAsRetransmitted(SocketTime now, TransmissionSequenceNumber nextTsn) {
             state = new ItemState.InFlight(now);
             numRetransmissions = Math.min(numRetransmissions + 1, 0xFFFF); // u16 saturating add
+            retransmissionBoundaryTsn = nextTsn;
+        }
+
+        /**
+         * Indicates if a SACK whose highest newly acknowledged TSN is
+         * {@code highestTsnNewlyAcked} is a valid miss indication for this chunk.
+         *
+         * <p>A SACK can only be used as evidence that a retransmitted chunk was lost if the peer
+         * generated it after the retransmission could have been received, which is when it newly
+         * acknowledges a chunk that was sent after the retransmission. This is only applied to
+         * retransmitted chunks, as the HTNA algorithm already guarantees it for the original
+         * transmission, except when in fast recovery and the cumulative TSN ack advances, where
+         * all missing chunks are to be counted (RFC 9260 section 7.2.4).
+         *
+         * @param highestTsnNewlyAcked the highest TSN newly acknowledged by the SACK
+         * @return true if the SACK counts as a miss indication for this chunk
+         */
+        boolean isMissIndication(TransmissionSequenceNumber highestTsnNewlyAcked) {
+            return !hasBeenRetransmitted()
+                    || highestTsnNewlyAcked.compareTo(retransmissionBoundaryTsn) >= 0;
         }
 
         /**

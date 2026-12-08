@@ -68,11 +68,13 @@ final class DataHandler {
      * fragments, with no assembled message the reader could take to free it, aborts the
      * association with an Out of Resource error cause and {@link ErrorKind#RESOURCE_EXHAUSTION}.
      *
-     * @param now  the current time
-     * @param tsn  the transmission sequence number of the chunk
-     * @param data the payload of the chunk
+     * @param now          the current time
+     * @param tsn          the transmission sequence number of the chunk
+     * @param data         the payload of the chunk
+     * @param immediateAck whether the chunk had the I (Immediate SACK) bit set, in which case the
+     *                     SACK is sent without delay
      */
-    void handleData(SocketTime now, TransmissionSequenceNumber tsn, DataFragment data) {
+    void handleData(SocketTime now, TransmissionSequenceNumber tsn, DataFragment data, boolean immediateAck) {
         if (data.payloadLength() == 0) {
             association.events.add(new SocketEvent.Error(
                     ErrorKind.PROTOCOL_VIOLATION,
@@ -119,7 +121,7 @@ final class DataHandler {
             // TODO: Implement
             return;
         }
-        if (tcb.dataTracker().observe(now, tsn, false)) {
+        if (tcb.dataTracker().observe(now, tsn, immediateAck)) {
             tcb.reassemblyQueue().add(tsn, data);
             abortIfMessageTooLarge(tcb);
         }
@@ -307,8 +309,12 @@ final class DataHandler {
 
         var chunks = tcb.retransmissionQueue()
                 .getChunksForFastRetransmit(now, builder.bytesRemaining());
+        if (chunks.isEmpty()) {
+            // Every chunk marked for fast retransmission had expired and was abandoned instead.
+            return;
+        }
         for (var chunk : chunks) {
-            builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data()));
+            builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data(), false));
         }
 
         assert !builder.isEmpty();

@@ -145,7 +145,7 @@ class InterleavedExpiredMessageSkipsDeliveredTest {
     private static boolean carriesFragmentStartingWith(byte[] packet, SctpOptions options, byte first) {
         try {
             for (var chunk : SctpPacket.fromBytes(packet.clone(), options, false).chunks()) {
-                if (chunk instanceof IDataChunk(var _, var data)) {
+                if (chunk instanceof IDataChunk(var _, var data, var _)) {
                     var payload = data.payloadBuffer();
                     if (payload.hasRemaining() && payload.get(payload.position()) == first) {
                         return true;

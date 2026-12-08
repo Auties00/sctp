@@ -139,6 +139,37 @@ class MetricsTest {
     }
 
     @Test
+    void retransmitsLostPacketOnlyOnceInLargeBurst() throws Exception {
+        var options = defaultOptions();
+        var socketA = createSocket("A", options);
+        var socketZ = createSocket("Z", options);
+        connectSockets(socketA, socketZ);
+
+        // A message large enough that many packets are still in flight when the second packet is
+        // detected as lost and fast retransmitted. The SACKs for those in-flight packets reach A
+        // before the retransmission reaches Z, and they must not cause the lost packet to be
+        // retransmitted again.
+        var payloadSize = options.mtu() * 20;
+        socketA.send(
+                new Message(new StreamId(1), new PayloadProtocolId(53), ByteBuffer.wrap(new byte[payloadSize])),
+                SendOptions.defaults());
+
+        // Receive first packet, drop second, receive the rest in order.
+        // A -> DATA -> Z
+        socketZ.handleInput(expectSentPacket(socketA.pollEvent()));
+        // A -> DATA -> /lost/ Z
+        expectSentPacket(socketA.pollEvent());
+        exchangePackets(socketA, socketZ);
+
+        assertEquals(payloadSize, socketZ.nextMessage().orElseThrow().payload().remaining());
+        var metrics = socketA.metrics().orElseThrow();
+        assertEquals(1, metrics.retransmittedPackets());
+        assertEquals(
+                SctpMath.roundDownTo4(options.mtu() - SctpPacket.COMMON_HEADER_SIZE),
+                metrics.retransmittedBytes());
+    }
+
+    @Test
     void retransmissionMetricsAreSetForFastRetransmit() throws Exception {
         var options = defaultOptions();
         var socketA = createSocket("A", options);

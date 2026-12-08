@@ -381,6 +381,7 @@ public final class RetransmissionQueue {
         maybeExitFastRecovery(sack.cumulativeTsnAck());
 
         var ackInfo = outstandingData.handleSack(
+                now,
                 sack.cumulativeTsnAck(),
                 sack.gapAckBlocks(),
                 isInFastRecovery());
@@ -480,7 +481,7 @@ public final class RetransmissionQueue {
         //   Note: Any DATA chunks that were sent to the address for which the T3-rtx timer expired
         //   but did not fit in one MTU (rule E3 above) should be marked for retransmission and sent
         //   as soon as cwnd allows (normally, when a SACK arrives).
-        outstandingData.nackAll();
+        outstandingData.nackAll(now);
 
         // From <https://datatracker.ietf.org/doc/html/rfc9260#section-6.3.3>:
         //
@@ -509,7 +510,8 @@ public final class RetransmissionQueue {
     /**
      * Returns a list of chunks to "fast retransmit" that would fit in one SCTP packet with
      * {@code bytesRemainingInPacket} bytes available. The current value of {@code cwnd} is
-     * ignored.
+     * ignored. Chunks that have expired are abandoned instead of being returned, so the list is
+     * empty when every chunk marked for fast retransmission has expired.
      *
      * @param now                    the current time
      * @param bytesRemainingInPacket the number of bytes available in the packet
@@ -522,7 +524,10 @@ public final class RetransmissionQueue {
         var oldUnackedPacketBytes = unackedPacketBytes();
 
         var toBeSent = outstandingData.drainChunksToFastRetransmit(now, bytesRemainingInPacket);
-        assert !toBeSent.isEmpty();
+        if (toBeSent.isEmpty()) {
+            // Every chunk marked for fast retransmission had expired and was abandoned.
+            return toBeSent;
+        }
 
         // From <https://datatracker.ietf.org/doc/html/rfc9260#section-7.2.4-5.4.1>:
         //

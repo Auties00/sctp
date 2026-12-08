@@ -618,14 +618,12 @@ final class ConnectHandler {
                 aRwnd,
                 capabilities,
                 association.events);
-        // The detected peer implementation and the RFC 3758 FORWARD-TSN rate limiter are
-        // per-peer knowledge (upstream keeps both outside the TCB, where they survive the swap),
-        // so a restarted or simultaneously-opened association carries them over from the
-        // replaced block.
+        // The detected peer implementation is per-peer knowledge (upstream keeps it outside the
+        // TCB, where it survives the swap), so a restarted or simultaneously-opened association
+        // carries it over from the replaced block.
         var previousTcb = association.tcb();
         if (previousTcb != null) {
             newTcb.setPeerImplementation(previousTcb.peerImplementation());
-            newTcb.setLimitForwardTsnUntil(previousTcb.limitForwardTsnUntil());
         }
 
         association.state(new State.Established(newTcb));

@@ -189,6 +189,15 @@ import java.util.OptionalInt;
  *                                                 option, it will aim to fill the congestion
  *                                                 window as much as it can, even if it results in
  *                                                 creating small fragmented packets (default: 6)
+ * @param immediateSackUnderCwndMtus               when the congestion window is below this
+ *                                                 number of MTUs, sent DATA and I-DATA chunks
+ *                                                 have the I (Immediate SACK) bit of RFC 7053
+ *                                                 set, so the receiver does not delay its SACK.
+ *                                                 As the sender is driven by SACKs, this shortens
+ *                                                 the time until it may send its next packet,
+ *                                                 which reduces latency on lightly used and lossy
+ *                                                 connections. Zero disables it (default: 10, the
+ *                                                 initial congestion window)
  * @param maxBurst                                 the number of packets that may be sent at once.
  *                                                 This is limited to avoid bursts that too
  *                                                 quickly fill the send buffer. Typically in a
@@ -273,6 +282,7 @@ public record SctpOptions(
         int cwndMtusInitial,
         int cwndMtusMin,
         int avoidFragmentationCwndMtus,
+        int immediateSackUnderCwndMtus,
         int maxBurst,
         OptionalInt maxRetransmissions,
         OptionalInt maxInitRetransmits,
@@ -311,6 +321,7 @@ public record SctpOptions(
             10,
             4,
             6,
+            10,
             4,
             OptionalInt.of(10),
             OptionalInt.of(8),
@@ -364,6 +375,7 @@ public record SctpOptions(
         requireNonNegative(cwndMtusInitial, "cwndMtusInitial");
         requireNonNegative(cwndMtusMin, "cwndMtusMin");
         requireNonNegative(avoidFragmentationCwndMtus, "avoidFragmentationCwndMtus");
+        requireNonNegative(immediateSackUnderCwndMtus, "immediateSackUnderCwndMtus");
         // maxBurst is an i32 in the Rust source: it deliberately stays signed and unvalidated
         requireNonNegative(maxRetransmissions, "maxRetransmissions");
         requireNonNegative(maxInitRetransmits, "maxInitRetransmits");
@@ -473,6 +485,7 @@ public record SctpOptions(
         private int cwndMtusInitial;
         private int cwndMtusMin;
         private int avoidFragmentationCwndMtus;
+        private int immediateSackUnderCwndMtus;
         private int maxBurst;
         private OptionalInt maxRetransmissions;
         private OptionalInt maxInitRetransmits;
@@ -512,6 +525,7 @@ public record SctpOptions(
             this.cwndMtusInitial = source.cwndMtusInitial;
             this.cwndMtusMin = source.cwndMtusMin;
             this.avoidFragmentationCwndMtus = source.avoidFragmentationCwndMtus;
+            this.immediateSackUnderCwndMtus = source.immediateSackUnderCwndMtus;
             this.maxBurst = source.maxBurst;
             this.maxRetransmissions = source.maxRetransmissions;
             this.maxInitRetransmits = source.maxInitRetransmits;
@@ -842,6 +856,18 @@ public record SctpOptions(
         }
 
         /**
+         * Sets the congestion window size, in number of MTUs, below which sent data chunks ask
+         * the receiver for an immediate SACK. See {@link SctpOptions#immediateSackUnderCwndMtus()}.
+         *
+         * @param immediateSackUnderCwndMtus the threshold, in number of MTUs, or zero to disable
+         * @return this builder
+         */
+        public Builder immediateSackUnderCwndMtus(int immediateSackUnderCwndMtus) {
+            this.immediateSackUnderCwndMtus = immediateSackUnderCwndMtus;
+            return this;
+        }
+
+        /**
          * Sets the number of packets that may be sent at once. See
          * {@link SctpOptions#maxBurst()}.
          *
@@ -999,6 +1025,7 @@ public record SctpOptions(
                     cwndMtusInitial,
                     cwndMtusMin,
                     avoidFragmentationCwndMtus,
+                    immediateSackUnderCwndMtus,
                     maxBurst,
                     maxRetransmissions,
                     maxInitRetransmits,

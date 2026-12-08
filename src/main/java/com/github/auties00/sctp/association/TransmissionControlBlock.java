@@ -28,6 +28,8 @@ import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import com.github.auties00.sctp.packet.chunk.Chunk;
 import com.github.auties00.sctp.packet.DataFragment;
 import com.github.auties00.sctp.packet.chunk.DataChunk;
+import com.github.auties00.sctp.packet.chunk.ForwardTsnChunk;
+import com.github.auties00.sctp.packet.chunk.IForwardTsnChunk;
 import com.github.auties00.sctp.packet.chunk.IDataChunk;
 import com.github.auties00.sctp.packet.parameter.OutgoingSsnResetRequestParameter;
 import com.github.auties00.sctp.packet.chunk.ReConfigChunk;
@@ -38,6 +40,7 @@ import com.github.auties00.sctp.receive.ReassemblyQueue;
 import com.github.auties00.sctp.transmit.RetransmissionQueue;
 import com.github.auties00.sctp.transmit.RetransmissionTimeoutCalculator;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.OptionalInt;
 
@@ -93,8 +96,13 @@ final class TransmissionControlBlock {
     private SctpImplementation peerImplementation;
 
     /**
-     * The earliest time at which the next FORWARD-TSN chunk may be sent, to limit the number of
-     * duplicate FORWARD-TSN chunks (see RFC 3758, section 3.5).
+     * Rate limiting of duplicate FORWARD-TSN chunks (see RFC 3758, section 3.5): the new
+     * cumulative TSN of the last sent FORWARD-TSN, or null when none was sent yet.
+     */
+    private TransmissionSequenceNumber lastForwardTsn;
+
+    /**
+     * The earliest time at which a duplicate of the last sent FORWARD-TSN chunk may be sent.
      */
     private SocketTime limitForwardTsnUntil;
 
@@ -292,21 +300,46 @@ final class TransmissionControlBlock {
     }
 
     /**
-     * Returns the earliest time at which the next FORWARD-TSN chunk may be sent.
+     * Expires chunks with a limited lifetime and adds a FORWARD-TSN (or I-FORWARD-TSN) chunk to
+     * {@code builder} if one should be sent. Only duplicates are rate limited: a chunk naming the
+     * same new cumulative TSN as the last one sent is held back until {@code min(200 ms, SRTT)}
+     * after it, while one that advances the cumulative TSN is sent immediately.
      *
-     * @return the earliest time the next FORWARD-TSN chunk may be sent
+     * @param now     the current time
+     * @param builder the packet builder the chunk is added to
      */
-    SocketTime limitForwardTsnUntil() {
-        return limitForwardTsnUntil;
-    }
-
-    /**
-     * Updates the earliest time at which the next FORWARD-TSN chunk may be sent.
-     *
-     * @param limitForwardTsnUntil the earliest time the next FORWARD-TSN chunk may be sent
-     */
-    void setLimitForwardTsnUntil(SocketTime limitForwardTsnUntil) {
-        this.limitForwardTsnUntil = limitForwardTsnUntil;
+    void maybeAddForwardTsn(SocketTime now, SctpPacket.Builder builder) {
+        if (!retransmissionQueue.shouldSendForwardTsn(now)) {
+            return;
+        }
+        var chunk = retransmissionQueue.createForwardTsn(builder.bytesRemaining());
+        var newCumulativeTsn = switch (chunk) {
+            case ForwardTsnChunk forwardTsn -> forwardTsn.newCumulativeTsn();
+            case IForwardTsnChunk iForwardTsn -> iForwardTsn.newCumulativeTsn();
+            default -> throw new AssertionError("Unexpected FORWARD-TSN chunk " + chunk);
+        };
+        // From <https://datatracker.ietf.org/doc/html/rfc3758#section-3.5>:
+        //
+        //   C3) If, after step C1 and C2, the "Advanced.Peer.Ack.Point" is greater than the
+        //   Cumulative TSN Ack Point, the data sender MUST send the data receiver a FORWARD TSN
+        //   chunk containing the latest value of the "Advanced.Peer.Ack.Point".
+        //
+        //   IMPLEMENTATION NOTE: An implementation may wish to limit the number of duplicate
+        //   FORWARD TSN chunks it sends by [...] waiting a full RTT before sending a duplicate
+        //   FORWARD TSN. [...] Any delay applied to the sending of FORWARD TSN chunk SHOULD NOT
+        //   exceed 200ms and MUST NOT exceed 500ms.
+        //
+        // Only duplicates are rate limited. A FORWARD-TSN that advances the cumulative TSN is sent
+        // immediately, as delaying it would block the receiver from delivering messages on ordered
+        // streams.
+        if (newCumulativeTsn.equals(lastForwardTsn) && now.compareTo(limitForwardTsnUntil) < 0) {
+            return;
+        }
+        var cap = Duration.ofMillis(200);
+        var srtt = rto.srtt();
+        lastForwardTsn = newCumulativeTsn;
+        limitForwardTsnUntil = now.plus(cap.compareTo(srtt) <= 0 ? cap : srtt); // min
+        builder.add(chunk);
     }
 
     /**
@@ -349,15 +382,16 @@ final class TransmissionControlBlock {
      * Wraps data in the data chunk variant negotiated for this association: an I-DATA chunk when
      * message interleaving is used, a DATA chunk otherwise.
      *
-     * @param tsn  the transmission sequence number of the chunk
-     * @param data the data to wrap
+     * @param tsn          the transmission sequence number of the chunk
+     * @param data         the data to wrap
+     * @param immediateAck whether to set the I (Immediate SACK) bit
      * @return the data chunk
      */
-    Chunk makeDataChunk(TransmissionSequenceNumber tsn, DataFragment data) {
+    Chunk makeDataChunk(TransmissionSequenceNumber tsn, DataFragment data, boolean immediateAck) {
         if (capabilities.messageInterleaving()) {
-            return new IDataChunk(tsn, data);
+            return new IDataChunk(tsn, data, immediateAck);
         }
-        return new DataChunk(tsn, data);
+        return new DataChunk(tsn, data, immediateAck);
     }
 
     /**
