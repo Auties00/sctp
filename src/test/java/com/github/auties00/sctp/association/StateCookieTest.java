@@ -16,10 +16,12 @@
 package com.github.auties00.sctp.association;
 
 import com.github.auties00.sctp.SctpImplementation;
+import com.github.auties00.sctp.ZeroChecksumMethod;
 import com.github.auties00.sctp.sequence.TransmissionSequenceNumber;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -35,11 +37,11 @@ class StateCookieTest {
                 new TransmissionSequenceNumber(654),
                 789,
                 1020304050L,
-                new Capabilities(
+                new PeerCapabilities(
                         true,
                         false,
                         true,
-                        true,
+                        ZeroChecksumMethod.LOWER_LAYER_DTLS,
                         123,
                         234));
     }
@@ -65,12 +67,12 @@ class StateCookieTest {
             assertEquals(new TransmissionSequenceNumber(654), deserialized.myInitialTsn());
             assertEquals(789, deserialized.aRwnd());
             assertEquals(1020304050L, deserialized.tieTag());
-            assertTrue(deserialized.capabilities().partialReliability());
-            assertFalse(deserialized.capabilities().messageInterleaving());
-            assertTrue(deserialized.capabilities().reconfig());
-            assertTrue(deserialized.capabilities().zeroChecksum());
-            assertEquals(123, deserialized.capabilities().negotiatedMaximumIncomingStreams());
-            assertEquals(234, deserialized.capabilities().negotiatedMaximumOutgoingStreams());
+            assertTrue(deserialized.peerCapabilities().partialReliability());
+            assertFalse(deserialized.peerCapabilities().messageInterleaving());
+            assertTrue(deserialized.peerCapabilities().reconfig());
+            assertEquals(ZeroChecksumMethod.LOWER_LAYER_DTLS, deserialized.peerCapabilities().zeroChecksumMethod());
+            assertEquals(123, deserialized.peerCapabilities().nbrOutboundStreams());
+            assertEquals(234, deserialized.peerCapabilities().nbrInboundStreams());
         }
     }
 
@@ -97,5 +99,38 @@ class StateCookieTest {
                 StateCookie.ParseException.class,
                 () -> StateCookie.fromBytes(mintedAsRust, SctpImplementation.DCSCTP_JAVA));
         assertEquals("Invalid state cookie magic", exception.getMessage());
+    }
+
+    @Test
+    void rejectsCookiesWithAZeroVerificationTag() {
+        for (var offset : new int[]{8, 12}) {
+            var serialized = sampleCookie().serialize(SctpImplementation.DCSCTP_JAVA);
+            Arrays.fill(serialized, offset, offset + 4, (byte) 0);
+            var exception = assertThrows(
+                    StateCookie.ParseException.class,
+                    () -> StateCookie.fromBytes(serialized, SctpImplementation.DCSCTP_JAVA));
+            assertEquals("Invalid verification tag in state cookie", exception.getMessage());
+        }
+    }
+
+    @Test
+    void peerCapabilitiesAreNegotiatedAgainstTheLocalOptions() {
+        var peer = new PeerCapabilities(true, true, true, ZeroChecksumMethod.LOWER_LAYER_DTLS, 65_535, 65_535);
+        var options = SctpOptions.builder()
+                .enablePartialReliability(false)
+                .enableMessageInterleaving(false)
+                .zeroChecksumMethod(ZeroChecksumMethod.NONE)
+                .announcedMaximumIncomingStreams(10)
+                .announcedMaximumOutgoingStreams(20)
+                .build();
+
+        var negotiated = peer.negotiate(options);
+
+        assertFalse(negotiated.partialReliability());
+        assertFalse(negotiated.messageInterleaving());
+        assertTrue(negotiated.reconfig());
+        assertFalse(negotiated.zeroChecksum());
+        assertEquals(10, negotiated.negotiatedMaximumIncomingStreams());
+        assertEquals(20, negotiated.negotiatedMaximumOutgoingStreams());
     }
 }
