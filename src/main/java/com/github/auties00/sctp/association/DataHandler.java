@@ -299,6 +299,10 @@ final class DataHandler {
 
         var chunks = tcb.retransmissionQueue()
                 .getChunksForFastRetransmit(now, builder.bytesRemaining());
+        if (chunks.isEmpty()) {
+            // Every chunk marked for fast retransmission had expired and was abandoned instead.
+            return;
+        }
         for (var chunk : chunks) {
             builder.add(tcb.makeDataChunk(chunk.tsn(), chunk.data()));
         }
