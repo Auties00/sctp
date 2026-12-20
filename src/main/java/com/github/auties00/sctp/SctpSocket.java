@@ -188,6 +188,12 @@ public final class SctpSocket implements AutoCloseable {
     private static final int WRITES_CLAIMED = 2;
 
     /**
+     * The flag {@link #feedLocked(ByteBuffer, List, boolean)} adds to what it left to write when
+     * messages, or the end of the association, wait for the handler on the calling thread.
+     */
+    private static final int DELIVERY_DUE = 4;
+
+    /**
      * The most echoed packets a thread other than the writer feeds to the engine in a row before
      * it leaves the rest to the writer thread: a peer that answers every packet keeps echoing for
      * as long as both sides have data the answers let them send, which must not hold a caller's
@@ -289,18 +295,19 @@ public final class SctpSocket implements AutoCloseable {
     private boolean echoesMoved;
 
     /**
-     * The thread other than the writer feeding {@link #deferredInput} to the engine, or
-     * {@code null} while none is; guarded by {@link #lock}. One thread at a time feeds the
-     * echoes it and the others moved there, in order; a thread that finds another one feeding
-     * them leaves its echoes to the writer thread, as the feeding thread may be inside a handler
-     * that waits for them.
+     * The thread draining {@link #deferredInput} after its own writes, or {@code null} while
+     * none is; guarded by {@link #lock}. One thread at a time drains: a thread that finds another
+     * one draining leaves its echoes to it, and the writer thread feeds deferred packets only
+     * while no thread drains or while the draining thread runs handlers. Every packet is taken
+     * from {@link #deferredInput} and fed to the engine under one hold of the lock, so the
+     * packets reach the engine in the order they were deferred, whichever threads feed them.
      */
     private Thread inputDrainer;
 
     /**
-     * Whether {@link #inputDrainer} is running the handlers a fed packet raised, so the packets
-     * echoed meanwhile on its thread cannot wait for it to come back to its loop; read and
-     * written only by that thread.
+     * Whether {@link #inputDrainer} is running the handlers a fed packet raised, which may wait
+     * for the packets deferred meanwhile, so the writer thread feeds them instead of waiting for
+     * the drainer to come back to its loop; guarded by {@link #lock}.
      */
     private boolean inputDrainerInHandlers;
 
@@ -334,6 +341,12 @@ public final class SctpSocket implements AutoCloseable {
     volatile Runnable writesDrainedHook;
 
     /**
+     * Test seam given every packet as it is fed to the engine, with {@link #lock} held, so in the
+     * order the engine receives them; it must not change the packet; {@code null} outside tests.
+     */
+    volatile Consumer<ByteBuffer> inputFedHook;
+
+    /**
      * Whether the transport sends without blocking, so the threads that generate packets write
      * them themselves once they release {@link #lock}, instead of waking the writer thread.
      */
@@ -341,7 +354,8 @@ public final class SctpSocket implements AutoCloseable {
 
     /**
      * The received packets that arrived on a thread inside this socket's own write or message
-     * handler, which the writer thread feeds to the engine; guarded by {@link #lock}.
+     * handler, which the {@link #inputDrainer} or the writer thread feeds to the engine, in
+     * order; guarded by {@link #lock}.
      */
     private final ArrayDeque<ByteBuffer> deferredInput;
 
@@ -2071,11 +2085,16 @@ public final class SctpSocket implements AutoCloseable {
      * the next timer by the new reading. A socket on the {@linkplain SctpClock#system() system
      * clock} never needs it; a socket whose clock does not follow real time, such as a test clock
      * advanced by hand, is told each time the clock moves, as its timer thread sleeps on real
-     * time. Does nothing once the socket is closed or the association died.
+     * time. When a timer ends the association, as when the retransmissions are exhausted, the
+     * {@linkplain #startDelivery(MessageHandler) message handler} is told on the calling thread
+     * before the call returns, unless received messages still wait for it: the thread that hands
+     * them over then tells it after the last one. Does nothing once the socket is closed or the
+     * association died.
      */
     public void runDueTimers() {
         var callbacks = new ArrayList<Runnable>();
         int write;
+        boolean deliver;
         lock.lock();
         try {
             if (terminated || deathKind != null) {
@@ -2085,11 +2104,19 @@ public final class SctpSocket implements AutoCloseable {
             dispatchLocked(callbacks, true);
             // The timer thread computed its sleep from an earlier reading
             timerWake.signal();
+            deliver = deliveryDueLocked();
+            if (deliver && engine.messagesReadyCount() > 0) {
+                // A timer completes no message, but messages left undelivered stay off a call of
+                // the caller, and the end that follows them waits for them
+                deliver = false;
+                deliveryLeftToWriter = true;
+                writerWake.signal();
+            }
             write = claimWritesLocked();
         } finally {
             lock.unlock();
         }
-        afterDispatch(callbacks, write, false, true);
+        afterDispatch(callbacks, write, deliver, true);
     }
 
     /**
@@ -3075,23 +3102,6 @@ public final class SctpSocket implements AutoCloseable {
      * @return {@code false} once the socket terminated or died, when the packet was dropped
      */
     private boolean handleInput(ByteBuffer packet) {
-        return handleInput(packet, false, false);
-    }
-
-    /**
-     * Feeds one received packet to the engine on the calling thread as
-     * {@link #handleInput(ByteBuffer)} does, for a thread that may be feeding the packets
-     * deferred by {@link #deferInput(ByteBuffer)} and the echoes of its own writes.
-     *
-     * @param packet  the packet, as {@link #handleInput(ByteBuffer)} takes it
-     * @param drained whether the calling thread is the {@link #inputDrainer} feeding the packet
-     *                from {@link #deferredInput}, so the handlers the packet raises are marked as
-     *                running for the packets they echo
-     * @param caller  whether the calling thread is inside a call of the socket's caller, whose
-     *                messages are left to the writer thread rather than delivered inside the call
-     * @return {@code false} once the socket terminated or died, when the packet was dropped
-     */
-    private boolean handleInput(ByteBuffer packet, boolean drained, boolean caller) {
         if (packet.limit() == 0) {
             // A zero-length datagram is legal on UDP but can never be an SCTP packet: drop it as
             // non-SCTP noise instead of raising a parse error (and a warning log line) per
@@ -3099,43 +3109,54 @@ public final class SctpSocket implements AutoCloseable {
             return true;
         }
         var callbacks = new ArrayList<Runnable>();
-        int write;
-        boolean deliver;
+        int fed;
         lock.lock();
         try {
             if (terminated || deathKind != null) {
                 return false;
             }
-            advanceEngineClockLocked();
-            engine.handleInput(packet.array(), packet.limit(), true);
-            dispatchLocked(callbacks, true);
-            deliver = deliveryDueLocked();
-            if (deliver && caller) {
-                deliver = false;
-                deliveryLeftToWriter = true;
-                writerWake.signal();
-            }
-            write = claimWritesLocked();
+            fed = feedLocked(packet, callbacks, false);
         } finally {
             lock.unlock();
         }
-        if (!drained) {
-            afterDispatch(callbacks, write, deliver, caller);
-            return true;
-        }
-        writeDispatched(write, caller);
-        if (deliver || !callbacks.isEmpty()) {
-            inputDrainerInHandlers = true;
-            try {
-                if (deliver) {
-                    deliverReady();
-                }
-                runCallbacks(callbacks);
-            } finally {
-                inputDrainerInHandlers = false;
-            }
-        }
+        afterDispatch(callbacks, fed & ~DELIVERY_DUE, (fed & DELIVERY_DUE) != 0, false);
         return true;
+    }
+
+    /**
+     * Feeds one received packet to the engine and dispatches what it generated, leaving the
+     * writes, the delivery and the handlers to the calling thread once it releases the lock. Must
+     * be called with the lock held while the association is alive. A packet taken from
+     * {@link #deferredInput} is taken and fed under the same hold of the lock, so the deferred
+     * packets reach the engine in the order they were deferred, whichever threads feed them.
+     *
+     * @param packet    the packet, as {@link #handleInput(ByteBuffer)} takes it
+     * @param callbacks collects the handlers the packet raised
+     * @param caller    whether the calling thread is inside a call of the socket's caller, whose
+     *                  messages are left to the writer thread rather than delivered inside the call
+     * @return what the dispatch left to write, as {@link #claimWritesLocked()} returned, with
+     *         {@link #DELIVERY_DUE} set when messages, or the end of the association, wait for
+     *         the handler on the calling thread
+     */
+    private int feedLocked(ByteBuffer packet, List<Runnable> callbacks, boolean caller) {
+        if (packet.limit() == 0) {
+            return NO_WRITES;
+        }
+        var hook = inputFedHook;
+        if (hook != null) {
+            hook.accept(packet);
+        }
+        advanceEngineClockLocked();
+        engine.handleInput(packet.array(), packet.limit(), true);
+        dispatchLocked(callbacks, true);
+        var deliver = deliveryDueLocked();
+        if (deliver && caller) {
+            deliver = false;
+            deliveryLeftToWriter = true;
+            writerWake.signal();
+        }
+        var write = claimWritesLocked();
+        return deliver ? write | DELIVERY_DUE : write;
     }
 
     /**
@@ -3236,10 +3257,11 @@ public final class SctpSocket implements AutoCloseable {
      * which moved the echoes of its own writes there and released {@link #writeLock}: the
      * packets a synchronous transport echoes are then handled by the thread that wrote, as the
      * packets it pushes directly are, rather than by the writer thread. A thread further up its
-     * own stack feeding them leaves them to that loop; a thread inside the message handler, or
-     * finding another thread feeding them, leaves them to the writer thread, as that thread may
-     * wait for them inside a handler. The messages fed packets complete inside a call of the
-     * caller are left to the writer thread, and so are the packets left after
+     * own stack feeding them, or another thread feeding them, leaves them to that thread's loop,
+     * which feeds every waiting packet before it stops; a thread inside the message handler
+     * leaves them to the writer thread, and so does a feeding thread while it runs the handlers
+     * a packet raised, as a handler may wait for them. The messages fed packets complete inside
+     * a call of the caller are left to the writer thread, and so are the packets left after
      * {@value #MAX_DRAINED_INPUT} in a row.
      *
      * @param caller whether the calling thread is inside a call of the socket's caller
@@ -3252,7 +3274,7 @@ public final class SctpSocket implements AutoCloseable {
                 return;
             }
             if (inputDrainer != null || deliveringThread == current) {
-                if (inputDrainer != current || inputDrainerInHandlers) {
+                if (inputDrainer == null || inputDrainerInHandlers) {
                     writerWake.signal();
                 }
                 return;
@@ -3264,11 +3286,17 @@ public final class SctpSocket implements AutoCloseable {
         var released = false;
         try {
             for (var drained = 0; ; drained++) {
-                ByteBuffer input;
+                ArrayList<Runnable> callbacks;
+                int fed;
                 lock.lock();
                 try {
-                    input = drained < MAX_DRAINED_INPUT ? deferredInput.pollFirst() : null;
-                    if (input == null) {
+                    inputDrainerInHandlers = false;
+                    var input = drained < MAX_DRAINED_INPUT ? deferredInput.pollFirst() : null;
+                    if (input == null || terminated || deathKind != null) {
+                        if (input != null) {
+                            // The association is dead: nothing feeds the packets any more
+                            deferredInput.clear();
+                        }
                         inputDrainer = null;
                         released = true;
                         if (!deferredInput.isEmpty()) {
@@ -3276,16 +3304,20 @@ public final class SctpSocket implements AutoCloseable {
                         }
                         return;
                     }
+                    // Allocated only for a packet: every drain ends on a look that finds none
+                    callbacks = new ArrayList<>();
+                    fed = feedLocked(input, callbacks, caller);
                 } finally {
                     lock.unlock();
                 }
-                handleInput(input, true, caller);
+                runDrainedHandlers(callbacks, fed, caller);
             }
         } finally {
             if (!released) {
                 lock.lock();
                 try {
                     inputDrainer = null;
+                    inputDrainerInHandlers = false;
                     if (!deferredInput.isEmpty()) {
                         writerWake.signal();
                     }
@@ -3294,6 +3326,38 @@ public final class SctpSocket implements AutoCloseable {
                 }
             }
         }
+    }
+
+    /**
+     * Does what feeding a deferred packet left to the {@link #inputDrainer}, once it released the
+     * lock: writes the packets it queued, then delivers the messages it completed and runs the
+     * handlers it raised, marked as running so that the writer thread feeds the packets
+     * deferred meanwhile, which a handler may wait for.
+     *
+     * @param callbacks the callbacks collected by the dispatch
+     * @param fed       what {@link #feedLocked(ByteBuffer, List, boolean)} returned
+     * @param caller    whether the calling thread is inside a call of the socket's caller
+     */
+    private void runDrainedHandlers(List<Runnable> callbacks, int fed, boolean caller) {
+        writeDispatched(fed & ~DELIVERY_DUE, caller);
+        var deliver = (fed & DELIVERY_DUE) != 0;
+        if (!deliver && callbacks.isEmpty()) {
+            return;
+        }
+        lock.lock();
+        try {
+            inputDrainerInHandlers = true;
+            if (!deferredInput.isEmpty()) {
+                writerWake.signal();
+            }
+        } finally {
+            lock.unlock();
+        }
+        // The drainer's next look at the deferred packets clears the mark
+        if (deliver) {
+            deliverReady();
+        }
+        runCallbacks(callbacks);
     }
 
     /**
@@ -3395,7 +3459,8 @@ public final class SctpSocket implements AutoCloseable {
      */
     private void writeLoop() {
         while (true) {
-            ByteBuffer input;
+            List<Runnable> callbacks = null;
+            var fed = NO_WRITES;
             boolean deliver;
             lock.lock();
             try {
@@ -3413,14 +3478,25 @@ public final class SctpSocket implements AutoCloseable {
                         // Nothing interrupts this thread to stop it: the loop ends on termination
                     }
                 }
-                input = deferredInput.pollFirst();
+                if (mayFeedDeferredInputLocked()) {
+                    var input = deferredInput.pollFirst();
+                    if (input != null) {
+                        if (terminated || deathKind != null) {
+                            // The association is dead: nothing feeds the packets any more
+                            deferredInput.clear();
+                        } else {
+                            callbacks = new ArrayList<>();
+                            fed = feedLocked(input, callbacks, false);
+                        }
+                    }
+                }
                 deliver = deliveryLeftToWriter;
                 deliveryLeftToWriter = false;
             } finally {
                 lock.unlock();
             }
-            if (input != null) {
-                handleInput(input);
+            if (callbacks != null) {
+                afterDispatch(callbacks, fed & ~DELIVERY_DUE, (fed & DELIVERY_DUE) != 0, false);
             }
             if (deliver) {
                 deliverReady();
@@ -3432,19 +3508,31 @@ public final class SctpSocket implements AutoCloseable {
     }
 
     /**
-     * Returns whether the writer thread has something to do: a deferred packet, messages left
-     * to it, or queued packets that no other thread is writing. Must be called with the lock
-     * held.
+     * Returns whether the writer thread has something to do: a deferred packet no other thread
+     * is feeding, messages left to it, or queued packets that no other thread is writing. Must be
+     * called with the lock held.
      *
      * @return whether the writer thread has something to do
      */
     private boolean hasWriterWorkLocked() {
-        if (!deferredInput.isEmpty() || deliveryLeftToWriter) {
+        if (deliveryLeftToWriter || !deferredInput.isEmpty() && mayFeedDeferredInputLocked()) {
             return true;
         }
         // The holder of the write lock writes what is queued before it stops, so over a transport
         // that sends without blocking the writer waits for it instead of spinning on the lock
         return !pendingWrites.isEmpty() && !(inlineWrites && writeLock.isLocked());
+    }
+
+    /**
+     * Returns whether the writer thread feeds the deferred packets: unless another thread is
+     * {@linkplain #inputDrainer feeding them} and will feed every one before it stops, the writer
+     * does, and it does as well while that thread runs the handlers a packet raised, which may
+     * wait for them. Must be called with the lock held.
+     *
+     * @return whether the writer thread feeds the deferred packets
+     */
+    private boolean mayFeedDeferredInputLocked() {
+        return inputDrainer == null || inputDrainerInHandlers;
     }
 
     /**
@@ -3931,9 +4019,37 @@ public final class SctpSocket implements AutoCloseable {
                         lock.unlock();
                     }
                     return false;
+                } catch (Error error) {
+                    requeueUnwrittenLocked(index + 1, count);
+                    throw error;
                 }
             }
             writeBatchSize = 0;
+        }
+    }
+
+    /**
+     * Puts the packets of {@link #writeBatch} not yet written back at the front of
+     * {@link #pendingWrites}, in order, and empties the batch, after a write failed with an
+     * {@link Error}: the next holder of {@link #writeLock} then writes them, instead of the
+     * emptied slots the batch would otherwise still count. Must be called with
+     * {@link #writeLock} held and the socket lock released.
+     *
+     * @param from  the index of the first packet not written
+     * @param count the number of packets the batch held
+     */
+    private void requeueUnwrittenLocked(int from, int count) {
+        // Emptied first, so a failure to take the lock still leaves no written slot counted
+        writeBatchSize = 0;
+        lock.lock();
+        try {
+            for (var index = count - 1; index >= from; index--) {
+                pendingWrites.addFirst(writeBatch[index]);
+                writeBatch[index] = null;
+            }
+            pendingWriteCount = pendingWrites.size();
+        } finally {
+            lock.unlock();
         }
     }
 

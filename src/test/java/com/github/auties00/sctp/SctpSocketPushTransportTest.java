@@ -297,15 +297,15 @@ class SctpSocketPushTransportTest {
     @DisplayName("writes every packet from the writer thread over a transport whose sends may block")
     void blockingTransportUsesWriter() throws Exception {
         var pipe = SyncPipe.pair(false);
-        var factory = new CountingFactory("a-");
-        var sockets = crossingPair(builder(pipe[0], "A").threadFactory(factory), builder(pipe[1], "Z"));
+        // The peer's threads are named apart, so the default name of a writer thread names A's
+        var sockets = crossingPair(builder(pipe[0], "A"),
+                builder(pipe[1], "Z").threadFactory(Thread.ofVirtual().name("z-", 0).factory()));
         try {
             for (var index = 0; index < 20; index++) {
                 sockets[0].selectStream(STREAM).send(BINARY, payload(index));
                 assertEquals(index, valueOf(sockets[1].receive(TIMEOUT)));
             }
-            var writer = factory.threads.get(1).getName();
-            assertEquals(Set.of(writer), pipe[0].sendingThreads);
+            assertEquals(Set.of("sctp-writer"), pipe[0].sendingThreads);
         } finally {
             sockets[0].close();
             sockets[1].close();
@@ -363,12 +363,14 @@ class SctpSocketPushTransportTest {
     @DisplayName("feeds the acknowledgements a synchronous pipe echoes into a send's writes on the sending thread, never the writer")
     void echoesStayOnTheSendingThread() throws Exception {
         var pipe = SyncPipe.pair(true);
-        var factory = new CountingFactory("a-");
         // The peer's clock stands still, so it acknowledges only from inside the sender's writes,
-        // and the sender's retransmission timer never expires during the test
-        var passive = builder(pipe[1], "Z").clock(() -> 1L).unconnected();
+        // and the sender's retransmission timer never expires during the test; the peer's threads
+        // are named apart, so the default name of a writer thread names the sender's
+        var passive = builder(pipe[1], "Z")
+                .clock(() -> 1L)
+                .threadFactory(Thread.ofVirtual().name("z-", 0).factory())
+                .unconnected();
         var active = builder(pipe[0], "A")
-                .threadFactory(factory)
                 .retransmissionTimeoutInitial(Duration.ofSeconds(30))
                 .retransmissionTimeoutMin(Duration.ofSeconds(30))
                 .retransmissionTimeoutMax(Duration.ofSeconds(30))
@@ -389,8 +391,7 @@ class SctpSocketPushTransportTest {
             sender.join(TIMEOUT);
             assertNull(failure.get());
             assertEquals(64 * 1024, message.payload().remaining());
-            var writer = factory.threads.get(1).getName();
-            assertFalse(pipe[0].sendingThreads.contains(writer), "the writer thread wrote: "
+            assertFalse(pipe[0].sendingThreads.contains("sctp-writer"), "the writer thread wrote: "
                     + pipe[0].sendingThreads);
             assertTrue(pipe[0].sendingThreads.contains("sender"));
         } finally {

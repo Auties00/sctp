@@ -14,6 +14,7 @@
 
 package com.github.auties00.sctp;
 
+import com.github.auties00.sctp.exception.AssociationAbortedException;
 import com.github.auties00.sctp.support.SyncPushPipe;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -25,7 +26,9 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.time.Duration;
+import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -123,6 +126,51 @@ class SctpClockTest {
             active.close();
             passive.close();
         }
+    }
+
+    @Test
+    @DisplayName("tells the message handler, before runDueTimers returns, that its timers exhausted the retransmissions")
+    void runDueTimersReportsTheEnd() throws Exception {
+        var clock = new ManualClock();
+        var pipe = SyncPushPipe.pair();
+        // A retransmission timeout far longer than the test, so the timer thread, which sleeps on
+        // real time, never fires a timer the test's own calls did not fire first
+        var timeout = Duration.ofSeconds(120);
+        var passive = socketBuilder(pipe[1], "Z", clock).unconnected();
+        var active = socketBuilder(pipe[0], "A", clock)
+                .retransmissionTimeoutInitial(timeout)
+                .retransmissionTimeoutMin(timeout)
+                .retransmissionTimeoutMax(timeout)
+                .maxRetransmissions(1)
+                .connect(TIMEOUT);
+        var ends = new CopyOnWriteArrayList<Thread>();
+        active.startDelivery(new MessageHandler() {
+            @Override
+            public void onMessage(Message message) {
+            }
+
+            @Override
+            public void onEnd(AssociationAbortedException reason) {
+                ends.add(Thread.currentThread());
+            }
+        });
+        try {
+            pipe[0].dropping = true;
+            active.selectStream(STREAM).send(BINARY, ByteBuffer.wrap(new byte[]{1, 2, 3}));
+            for (var round = 0; round < 10 && active.state() != SocketState.CLOSED; round++) {
+                assertEquals(List.of(), ends);
+                clock.advance(timeout.plusSeconds(1));
+                active.runDueTimers();
+            }
+            assertEquals(SocketState.CLOSED, active.state());
+            assertEquals(List.of(Thread.currentThread()), ends);
+            active.runDueTimers();
+            assertEquals(1, ends.size());
+        } finally {
+            active.close();
+            passive.close();
+        }
+        assertEquals(1, ends.size(), "the end is told once");
     }
 
     @Test

@@ -36,12 +36,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The buffered amounts {@link SendQueue} publishes for other threads: they follow the amounts the
  * queue keeps through every change, for any stream identifier, and a reader racing the owner
- * never sees a value the owner did not store.
+ * reads only values the owner stored, including on the directory pages the owner creates
+ * meanwhile. The release and acquire ordering itself cannot be shown failing here: on a strongly
+ * ordered host plain accesses pass these tests too, so they guard the values and the structure
+ * a racing read goes through, not the ordering.
  */
 class PublishedBufferedAmountTest {
     private static final int MTU = 1280;
@@ -127,7 +129,7 @@ class PublishedBufferedAmountTest {
     }
 
     @Test
-    @DisplayName("never shows a reader racing the owner a value the owner did not store")
+    @DisplayName("lets a reader racing the owner read only the amounts the owner stored on one stream")
     void racingReader() throws Exception {
         var queue = new SendQueue(MTU, SctpOptions.defaults(), new Events());
         var stop = new AtomicBoolean();
@@ -138,7 +140,8 @@ class PublishedBufferedAmountTest {
             while (!stop.get()) {
                 var amount = queue.publishedBufferedAmount(stream);
                 var total = queue.publishedTotalBufferedAmount();
-                if (amount % 1000 != 0 || amount < 0 || total % 1000 != 0 || total < 0) {
+                if (amount % 1000 != 0 || amount < 0 || amount > 2000
+                        || total % 1000 != 0 || total < 0 || total > 2000) {
                     failure.compareAndSet(null, "read " + amount + " and " + total);
                 }
             }
@@ -156,6 +159,44 @@ class PublishedBufferedAmountTest {
         }
         assertNull(failure.get());
         assertEquals(0, queue.publishedBufferedAmount(stream));
-        assertTrue(queue.publishedTotalBufferedAmount() == 0);
+        assertEquals(0, queue.publishedTotalBufferedAmount());
+    }
+
+    @Test
+    @DisplayName("lets a reader racing the owner through new directory pages read only the amounts the owner stored")
+    void racingReaderOnNewPages() throws Exception {
+        var queue = new SendQueue(MTU, SctpOptions.defaults(), new Events());
+        var stop = new AtomicBoolean();
+        var failure = new AtomicReference<String>();
+        // One stream on each page but the first, every page created while the reader looks at it
+        var reader = Thread.ofPlatform().start(() -> {
+            while (!stop.get()) {
+                for (var page = 1; page < 256; page++) {
+                    var amount = queue.publishedBufferedAmount(new StreamId(page << 8 | page));
+                    if (amount != 0 && amount != 1000) {
+                        failure.compareAndSet(null, "read " + amount + " on page " + page);
+                    }
+                }
+            }
+        });
+        try {
+            for (var page = 1; page < 256; page++) {
+                add(queue, page << 8 | page, 1000);
+            }
+            // Let the reader find the last page before it stops
+            var deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (queue.publishedBufferedAmount(new StreamId(255 << 8 | 255)) != 1000
+                    && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+        } finally {
+            stop.set(true);
+            reader.join();
+        }
+        assertNull(failure.get());
+        for (var page = 1; page < 256; page++) {
+            assertEquals(1000, queue.publishedBufferedAmount(new StreamId(page << 8 | page)), "page " + page);
+        }
+        assertEquals(255 * 1000, queue.publishedTotalBufferedAmount());
     }
 }
