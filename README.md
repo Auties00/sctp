@@ -227,6 +227,20 @@ On timeout, `suspend` throws the highest-priority blocking condition as one of t
 is the non-blocking flavor: it captures immediately or throws, and the caller retries after
 driving the channel further.
 
+## Benchmarks
+
+The `jmh` directory holds JMH benchmarks of the socket's send and query paths, built against the
+installed library and never part of a release:
+
+```shell
+mvn -DskipTests install
+mvn -f jmh/pom.xml package
+java -jar jmh/target/benchmarks.jar -prof com.github.auties00.sctp.jmh.ThreadParkProfiler
+```
+
+The `ThreadParkProfiler` reports the threads parked per operation, which counts the hand-offs
+between threads and the waits for the socket's lock on a path.
+
 ## License
 
 [Apache License 2.0](LICENSE), as a derivative work of [dcSCTP](https://github.com/webrtc/dcsctp)
