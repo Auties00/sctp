@@ -46,7 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * A socket over a {@link PushPacketTransport} with its messages handed to a
  * {@link MessageHandler}: no reader thread, packets processed and answered on the thread that
  * pushes them, messages delivered there, and the echoes of a synchronous pipe, which would
- * otherwise nest the two sockets' calls without bound, handed to the writer thread.
+ * otherwise nest the two sockets' calls without bound, processed by the writing thread once its
+ * write returned, with the messages they complete inside a send handed to the writer thread.
  */
 @Timeout(60)
 class SctpSocketPushTransportTest {
@@ -355,6 +356,46 @@ class SctpSocketPushTransportTest {
         } finally {
             sockets[0].close();
             sockets[1].close();
+        }
+    }
+
+    @Test
+    @DisplayName("feeds the acknowledgements a synchronous pipe echoes into a send's writes on the sending thread, never the writer")
+    void echoesStayOnTheSendingThread() throws Exception {
+        var pipe = SyncPipe.pair(true);
+        var factory = new CountingFactory("a-");
+        // The peer's clock stands still, so it acknowledges only from inside the sender's writes,
+        // and the sender's retransmission timer never expires during the test
+        var passive = builder(pipe[1], "Z").clock(() -> 1L).unconnected();
+        var active = builder(pipe[0], "A")
+                .threadFactory(factory)
+                .retransmissionTimeoutInitial(Duration.ofSeconds(30))
+                .retransmissionTimeoutMin(Duration.ofSeconds(30))
+                .retransmissionTimeoutMax(Duration.ofSeconds(30))
+                .connect(TIMEOUT);
+        try {
+            pipe[0].sendingThreads.clear();
+            var failure = new AtomicReference<Throwable>();
+            var sender = Thread.ofVirtual().name("sender").start(() -> {
+                try {
+                    // Far more than the initial congestion window, which only the echoed
+                    // acknowledgements open
+                    active.selectStream(STREAM).send(BINARY, ByteBuffer.allocate(64 * 1024));
+                } catch (Throwable throwable) {
+                    failure.set(throwable);
+                }
+            });
+            var message = passive.receive(TIMEOUT);
+            sender.join(TIMEOUT);
+            assertNull(failure.get());
+            assertEquals(64 * 1024, message.payload().remaining());
+            var writer = factory.threads.get(1).getName();
+            assertFalse(pipe[0].sendingThreads.contains(writer), "the writer thread wrote: "
+                    + pipe[0].sendingThreads);
+            assertTrue(pipe[0].sendingThreads.contains("sender"));
+        } finally {
+            active.close();
+            passive.close();
         }
     }
 

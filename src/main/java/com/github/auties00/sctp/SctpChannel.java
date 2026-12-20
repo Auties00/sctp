@@ -67,7 +67,8 @@ import java.util.random.RandomGenerator;
  * <em>not thread-safe</em>: confine each instance (including its {@linkplain Stream stream
  * handles} and {@linkplain SendRequest send requests}) to a single thread, typically the event
  * loop thread that also owns the transport. Every state transition happens inside the caller's
- * own calls.
+ * own calls, and protocol time is read from the {@linkplain Builder#clock(SctpClock) clock}
+ * configured on the builder, the system monotonic clock by default, on each of them.
  *
  * <p><strong>Non-blocking semantics.</strong> No method ever blocks. Send operations either
  * enqueue immediately or throw {@link SendException.ResourceExhaustion}; backpressure is
@@ -138,6 +139,16 @@ public final class SctpChannel implements AutoCloseable {
     private final ByteBuffer receiveBuffer;
     private final ArrayDeque<SocketEvent> events;
     private final ArrayDeque<ByteBuffer> pendingPackets;
+
+    /**
+     * The clock protocol time is measured on.
+     */
+    private final SctpClock clock;
+
+    /**
+     * The reading of {@link #clock} at the channel's creation, the origin of the engine's
+     * timeline.
+     */
     private final long epochNanos;
 
     /**
@@ -153,13 +164,14 @@ public final class SctpChannel implements AutoCloseable {
     private boolean terminated;
 
     private SctpChannel(String name, SctpOptions options, RandomGenerator random,
-                        ByteChannel transport) {
+                        ByteChannel transport, SctpClock clock) {
         this.engine = new Socket(name, options, random);
         this.transport = transport;
         this.receiveBuffer = ByteBuffer.allocate(MAX_DATAGRAM_SIZE);
         this.events = new ArrayDeque<>();
         this.pendingPackets = new ArrayDeque<>();
-        this.epochNanos = System.nanoTime();
+        this.clock = clock;
+        this.epochNanos = clock.nanos();
     }
 
     /**
@@ -227,6 +239,7 @@ public final class SctpChannel implements AutoCloseable {
         private final SctpOptions.Builder options;
         private String name;
         private RandomGenerator random;
+        private SctpClock clock;
 
         private Builder() {
             this.options = SctpOptions.builder();
@@ -256,6 +269,22 @@ public final class SctpChannel implements AutoCloseable {
          */
         public B random(RandomGenerator random) {
             this.random = Objects.requireNonNull(random, "random");
+            return self();
+        }
+
+        /**
+         * Sets the monotonic clock every protocol timer and timestamp of the channel is measured
+         * on (default: {@link SctpClock#system()}). The channel reads it on the caller's thread,
+         * in every call that drives the association and in {@link SctpChannel#nextTimeout()}, so
+         * a test clock advanced by hand fires the timers it made due on the next
+         * {@link SctpChannel#process()} call.
+         *
+         * @param clock the clock
+         * @return this builder
+         * @throws NullPointerException if {@code clock} is {@code null}
+         */
+        public B clock(SctpClock clock) {
+            this.clock = Objects.requireNonNull(clock, "clock");
             return self();
         }
 
@@ -742,7 +771,8 @@ public final class SctpChannel implements AutoCloseable {
 
         SctpChannel build(ByteChannel transport) {
             var random = this.random != null ? this.random : strongRandom();
-            return new SctpChannel(name, options.build(), random, transport);
+            return new SctpChannel(name, options.build(), random, transport,
+                    clock != null ? clock : SctpClock.system());
         }
 
         private static RandomGenerator strongRandom() {
@@ -988,7 +1018,7 @@ public final class SctpChannel implements AutoCloseable {
         if (timeout.equals(SocketTime.infiniteFuture())) {
             return NO_TIMEOUT;
         }
-        var nowNanos = Math.max(0, System.nanoTime() - epochNanos);
+        var nowNanos = Math.max(0, clock.nanos() - epochNanos);
         return Duration.ofNanos(Math.max(0, timeout.nanos() - nowNanos));
     }
 
@@ -1115,6 +1145,18 @@ public final class SctpChannel implements AutoCloseable {
         pendingPackets.clear();
         closeTransportQuietly();
         return state;
+    }
+
+    /**
+     * Returns the number of payload bytes enqueued on every stream together and not yet handed to
+     * the transmission machinery: the sum of the streams'
+     * {@linkplain SctpStream#bufferedAmount() buffered amounts}, which the
+     * {@linkplain Builder#maxSendBufferSize(int) send buffer size} bounds.
+     *
+     * @return the total buffered amount, in bytes
+     */
+    public int totalBufferedAmount() {
+        return engine.totalBufferedAmount();
     }
 
     /**
@@ -1526,11 +1568,12 @@ public final class SctpChannel implements AutoCloseable {
     }
 
     /**
-     * Advances the engine's virtual clock to the current instant on the channel's nanoTime-based
-     * timeline, firing any due timers. Must be called before other engine interactions.
+     * Advances the engine's virtual clock to the current reading of the channel's
+     * {@linkplain Builder#clock(SctpClock) clock}, firing any due timers. Must be called before
+     * other engine interactions.
      */
     private void advanceEngineClock() {
-        engine.advanceTime(new SocketTime(Math.max(0, System.nanoTime() - epochNanos)));
+        engine.advanceTime(new SocketTime(Math.max(0, clock.nanos() - epochNanos)));
     }
 
     /**

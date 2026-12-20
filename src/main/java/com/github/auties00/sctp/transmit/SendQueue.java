@@ -32,6 +32,8 @@ import com.github.auties00.sctp.sequence.StreamSequenceNumber;
 import com.github.auties00.sctp.sequence.StreamKey;
 import com.github.auties00.sctp.packet.DataFragment;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -53,8 +55,30 @@ import java.util.List;
  * {@link SocketEvent.BufferedAmountLow} and {@link SocketEvent.TotalBufferedAmountLow} events on
  * downward threshold crossings, and implements the pause/reset lifecycle used by outgoing stream
  * resets (RFC 6525).
+ *
+ * <p>The queue is not thread-safe, with one exception: the buffered amounts are published as they
+ * change, so {@link #publishedBufferedAmount(StreamId)} and
+ * {@link #publishedTotalBufferedAmount()} may be called from any thread while the thread that
+ * owns the queue changes it.
  */
 public final class SendQueue {
+    /**
+     * The pages of {@link #directory}, each holding the streams that share a high byte.
+     */
+    private static final int DIRECTORY_PAGES = 256;
+
+    /**
+     * The release and acquire accessors of the pages of {@link #directory}.
+     */
+    private static final VarHandle DIRECTORY_PAGE =
+            MethodHandles.arrayElementVarHandle(OutgoingStream[][].class);
+
+    /**
+     * The release and acquire accessors of the slots of a page of {@link #directory}.
+     */
+    private static final VarHandle DIRECTORY_SLOT =
+            MethodHandles.arrayElementVarHandle(OutgoingStream[].class);
+
     private boolean enableMessageInterleaving;
     private final int defaultPriority;
     private final int defaultLowBufferedAmountLowThreshold;
@@ -67,6 +91,17 @@ public final class SendQueue {
      */
     private int producedBytes;
     private final LinkedHashMap<StreamId, OutgoingStream> streams;
+
+    /**
+     * The streams of {@link #streams} by identifier, for the readers of
+     * {@link #publishedBufferedAmount(StreamId)}: a stream identifier is an unsigned 16-bit value,
+     * whose high byte selects one of {@value #DIRECTORY_PAGES} pages, allocated with the first
+     * stream they hold, and whose low byte the stream's slot in it. Pages and slots are written
+     * with release semantics once the stream is complete and read with acquire semantics, so a
+     * reader sees either no stream or a complete one.
+     */
+    private final OutgoingStream[][] directory;
+
     private final EventSink events;
 
     /**
@@ -125,6 +160,7 @@ public final class SendQueue {
                 () -> events.add(new SocketEvent.TotalBufferedAmountLow()));
         this.currentMessageId = new OutgoingMessageId(0);
         this.streams = new LinkedHashMap<>();
+        this.directory = new OutgoingStream[DIRECTORY_PAGES][];
         this.scheduler = new StreamScheduler(maxPayloadBytes);
         this.events = events;
     }
@@ -421,6 +457,41 @@ public final class SendQueue {
         return scheduler.hasActiveStreams();
     }
 
+    /**
+     * Returns the stream with the given identifier, creating it with the default priority and
+     * low threshold when it does not exist yet.
+     *
+     * @param streamId the stream identifier
+     * @return the stream
+     */
+    private OutgoingStream streamOf(StreamId streamId) {
+        var stream = streams.get(streamId);
+        if (stream == null) {
+            stream = makeStream(streamId, defaultPriority, defaultLowBufferedAmountLowThreshold);
+            putStream(streamId, stream);
+        }
+        return stream;
+    }
+
+    /**
+     * Stores a stream in {@link #streams} and publishes it in {@link #directory}.
+     *
+     * @param streamId the stream identifier
+     * @param stream   the stream
+     */
+    private void putStream(StreamId streamId, OutgoingStream stream) {
+        streams.put(streamId, stream);
+        var id = streamId.value();
+        var page = directory[id >>> 8];
+        if (page == null) {
+            page = new OutgoingStream[DIRECTORY_PAGES];
+            DIRECTORY_SLOT.setRelease(page, id & 0xFF, stream);
+            DIRECTORY_PAGE.setRelease(directory, id >>> 8, page);
+        } else {
+            DIRECTORY_SLOT.setRelease(page, id & 0xFF, stream);
+        }
+    }
+
     private OutgoingStream makeStream(StreamId streamId, int priority, int lowThreshold) {
         return new OutgoingStream(priority, lowThreshold,
                 () -> events.add(new SocketEvent.BufferedAmountLow(streamId)));
@@ -446,10 +517,7 @@ public final class SendQueue {
                 expiresAt(now, sendOptions),
                 sendOptions.lifecycleId().orElse(null));
         var streamId = message.streamId();
-        var stream = streams.computeIfAbsent(streamId, id -> makeStream(
-                id,
-                defaultPriority,
-                defaultLowBufferedAmountLowThreshold));
+        var stream = streamOf(streamId);
         var messageId = currentMessageId;
         currentMessageId = currentMessageId.plus(1);
         stream.bufferedAmount.add(message.payload().remaining());
@@ -490,10 +558,7 @@ public final class SendQueue {
                 sendOptions.maxRetransmissions().orElse(0xFFFF),
                 expiresAt(now, sendOptions),
                 sendOptions.lifecycleId().orElse(null));
-        var stream = streams.computeIfAbsent(streamId, id -> makeStream(
-                id,
-                defaultPriority,
-                defaultLowBufferedAmountLowThreshold));
+        var stream = streamOf(streamId);
         var messageId = currentMessageId;
         currentMessageId = currentMessageId.plus(1);
         var handle = new StreamingMessage(streamId, messageId);
@@ -766,10 +831,7 @@ public final class SendQueue {
      * @param streamId the stream to prepare for reset
      */
     public void prepareResetStream(StreamId streamId) {
-        var stream = streams.computeIfAbsent(streamId, id -> makeStream(
-                id,
-                defaultPriority,
-                defaultLowBufferedAmountLowThreshold));
+        var stream = streamOf(streamId);
         if (stream.pauseState != PauseState.NOT_PAUSED) {
             // Already in progress.
             return;
@@ -964,6 +1026,34 @@ public final class SendQueue {
     }
 
     /**
+     * Returns the number of enqueued payload bytes on the provided stream as
+     * {@link #bufferedAmount(StreamId)} does, from any thread: the value the thread that owns the
+     * queue last stored, never a value it was changing.
+     *
+     * @param streamId the stream to query
+     * @return the buffered amount, in bytes
+     */
+    public int publishedBufferedAmount(StreamId streamId) {
+        var id = streamId.value();
+        var page = (OutgoingStream[]) DIRECTORY_PAGE.getAcquire(directory, id >>> 8);
+        if (page == null) {
+            return 0;
+        }
+        var stream = (OutgoingStream) DIRECTORY_SLOT.getAcquire(page, id & 0xFF);
+        return stream == null ? 0 : stream.bufferedAmount.published();
+    }
+
+    /**
+     * Returns the total number of enqueued payload bytes as {@link #totalBufferedAmount()} does,
+     * from any thread: the value the thread that owns the queue last stored.
+     *
+     * @return the total buffered amount, in bytes
+     */
+    public int publishedTotalBufferedAmount() {
+        return bufferedAmount.published();
+    }
+
+    /**
      * Returns the buffered-amount-low threshold of the provided stream.
      *
      * @param streamId the stream to query
@@ -985,10 +1075,7 @@ public final class SendQueue {
      * @param threshold the new threshold, in bytes
      */
     public void setBufferedAmountLowThreshold(StreamId streamId, int threshold) {
-        var stream = streams.computeIfAbsent(streamId, id -> makeStream(
-                id,
-                defaultPriority,
-                defaultLowBufferedAmountLowThreshold));
+        var stream = streamOf(streamId);
         stream.bufferedAmount.setLowThreshold(threshold);
     }
 
@@ -1004,10 +1091,7 @@ public final class SendQueue {
             throw new IllegalArgumentException(
                     "priority must be an unsigned 16-bit integer: " + priority);
         }
-        var stream = streams.computeIfAbsent(streamId, id -> makeStream(
-                id,
-                defaultPriority,
-                defaultLowBufferedAmountLowThreshold));
+        var stream = streamOf(streamId);
         stream.priority = priority;
     }
 
@@ -1089,7 +1173,7 @@ public final class SendQueue {
             stream.nextSsn = new StreamSequenceNumber(s.nextSsn());
             stream.nextUnorderedMid = new MessageId((int) s.nextUnorderedMid());
             stream.nextOrderedMid = new MessageId((int) s.nextOrderedMid());
-            streams.put(streamId, stream);
+            putStream(streamId, stream);
         }
     }
 
@@ -1460,6 +1544,23 @@ public final class SendQueue {
      * value in {@link #setLowThreshold(int)}.
      */
     private static final class ThresholdWatcher {
+        /**
+         * The release and acquire accessor of {@link #value}.
+         */
+        private static final VarHandle VALUE;
+
+        static {
+            try {
+                VALUE = MethodHandles.lookup().findVarHandle(ThresholdWatcher.class, "value", int.class);
+            } catch (ReflectiveOperationException exception) {
+                throw new ExceptionInInitializerError(exception);
+            }
+        }
+
+        /**
+         * The current value: written by the thread that owns the queue with release semantics,
+         * read by it plainly and by any other thread through {@link #published()}.
+         */
         private int value;
         private int lowThreshold;
         private final Runnable lowCallback;
@@ -1483,6 +1584,15 @@ public final class SendQueue {
          */
         int value() {
             return value;
+        }
+
+        /**
+         * Returns the current value from any thread.
+         *
+         * @return the value last stored
+         */
+        int published() {
+            return (int) VALUE.getAcquire(this);
         }
 
         /**
@@ -1513,7 +1623,7 @@ public final class SendQueue {
          * @param rhs the amount to add
          */
         void add(int rhs) {
-            value += rhs;
+            VALUE.setRelease(this, value + rhs);
         }
 
         /**
@@ -1526,8 +1636,9 @@ public final class SendQueue {
             assert value >= rhs;
 
             var oldValue = value;
-            value -= rhs;
-            if (oldValue > lowThreshold && value <= lowThreshold) {
+            var newValue = oldValue - rhs;
+            VALUE.setRelease(this, newValue);
+            if (oldValue > lowThreshold && newValue <= lowThreshold) {
                 lowCallback.run();
             }
         }

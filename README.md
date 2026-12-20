@@ -102,6 +102,13 @@ amount fell to the threshold set with `setBufferedAmountLowThreshold`, once per 
 `onTotalBufferedAmountLow` and `onError` (non-fatal protocol errors, otherwise only logged at
 `DEBUG`). Producers that pace themselves can also block with `stream.awaitBufferedAmount(bytes,
 timeout)` or `prepareSend(ppid).trySend(payload, timeout)`, both woken by acknowledgements.
+`stream.bufferedAmount()` and `socket.totalBufferedAmount()` are read without the socket's lock,
+so polling them never waits for the socket's own threads.
+
+Every protocol timer runs on the builder's `clock(SctpClock)`, `System.nanoTime()` by default. A
+stack that runs on a clock of its own (a simulation, a test that advances time by hand) passes it
+there and calls `socket.runDueTimers()` whenever the clock moves out of step with real time;
+`SctpChannel` reads its clock on every `process()` and `nextTimeout()` call.
 
 A transport that already holds each received datagram in a buffer of its own (a DTLS engine)
 implements `PacketTransport` and passes it to `SctpSocket.builder(PacketTransport)`: received

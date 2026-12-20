@@ -80,7 +80,9 @@ import java.util.stream.Collectors;
  * directly to inject a deterministic {@link RandomGenerator} and keep virtual-time control.
  *
  * <p>This class performs no I/O, spawns no threads and never reads the system clock; it performs
- * no synchronization either, so callers must serialize every access to an instance.
+ * no synchronization either, so callers must serialize every access to an instance, except
+ * {@link #publishedBufferedAmount(StreamId)} and {@link #publishedTotalBufferedAmount()}, which
+ * any thread may call at any time.
  */
 public final class Socket implements AutoCloseable {
     private static final System.Logger LOGGER = System.getLogger(Socket.class.getName());
@@ -1147,6 +1149,29 @@ public final class Socket implements AutoCloseable {
      */
     public int bufferedAmount(StreamId streamId) {
         return association.sendQueue.bufferedAmount(streamId);
+    }
+
+    /**
+     * Returns the number of bytes of data currently queued to be sent on a given stream, as
+     * {@link #bufferedAmount(StreamId)} does, from any thread and without the serialization every
+     * other call needs: the amount the thread driving the socket last stored.
+     *
+     * @param streamId the stream to query
+     * @return the number of queued bytes
+     */
+    public int publishedBufferedAmount(StreamId streamId) {
+        return association.sendQueue.publishedBufferedAmount(streamId);
+    }
+
+    /**
+     * Returns the total number of bytes of data currently queued to be sent, as
+     * {@link #totalBufferedAmount()} does, from any thread and without the serialization every
+     * other call needs: the amount the thread driving the socket last stored.
+     *
+     * @return the total number of queued bytes
+     */
+    public int publishedTotalBufferedAmount() {
+        return association.sendQueue.publishedTotalBufferedAmount();
     }
 
     /**

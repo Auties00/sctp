@@ -393,6 +393,25 @@ class SctpChannelTest {
     }
 
     @Test
+    void totalBufferedAmountSumsTheStreams() {
+        assertTimeoutPreemptively(TEST_TIMEOUT, () -> {
+            var peers = connectedPair();
+            try (var passive = peers[0]; var active = peers[1]) {
+                assertEquals(0, active.channel.totalBufferedAmount());
+                // The passive channel is not processed, so the congestion window holds back bytes
+                var first = active.channel.selectStream(StreamId.of(1));
+                var second = active.channel.selectStream(StreamId.of(2));
+                first.send(PROTOCOL, ByteBuffer.wrap(new byte[100_000]));
+                second.send(PROTOCOL, ByteBuffer.wrap(new byte[30_000]));
+                assertTrue(first.bufferedAmount() > 0);
+                assertTrue(second.bufferedAmount() > 0);
+                assertEquals(first.bufferedAmount() + second.bufferedAmount(),
+                        active.channel.totalBufferedAmount());
+            }
+        });
+    }
+
+    @Test
     void builderRejectsBlockingAndUnconnectedTransports() throws IOException {
         try (var blocking = DatagramChannel.open()) {
             blocking.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));

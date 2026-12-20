@@ -30,9 +30,12 @@ public interface PacketReceiver {
      * feeds it to the protocol engine, writes the packets the engine answers with when the
      * transport {@linkplain PushPacketTransport#sendsWithoutBlocking() sends without blocking},
      * hands the messages it completes to the message handler and runs the socket's handlers. A
-     * datagram that arrives on a thread already inside this socket's own write, or inside its
-     * message handler, as one a synchronous in-memory pipe echoes back, is processed by the
-     * socket's writer thread instead, so the call never re-enters the socket's handlers.
+     * datagram that arrives on a thread already inside this socket's own write, as one a
+     * synchronous in-memory pipe echoes back, is processed by that thread once the write
+     * returned, and one that arrives inside the socket's message handler by the socket's writer
+     * thread, so the call never re-enters the socket's handlers. The messages an echo completes
+     * while the socket's caller is inside a call such as a send reach the message handler from
+     * the writer thread, never inside that call.
      *
      * <p>The buffer is handed over: the bytes between its position and limit are the datagram,
      * and the caller must neither modify nor reuse it afterwards. A writable heap buffer whose
