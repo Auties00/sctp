@@ -38,7 +38,7 @@ Requires Java 25.
 <dependency>
     <groupId>com.github.auties00</groupId>
     <artifactId>sctp</artifactId>
-    <version>1.0.0</version>
+    <version>1.1.0</version>
 </dependency>
 ```
 
